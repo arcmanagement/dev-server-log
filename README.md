@@ -126,8 +126,9 @@ drive-relative paths on Windows. Resolve its result against your chosen base
 directory if you need an absolute path. `runLoggedProcess` resolves its log
 paths against the supplied `cwd`.
 
-`normalizeForwardedArgs` is internal to the CLI. Pass the command arguments
-directly through the library's `args` option.
+The public `normalizeForwardedArgs` export was removed. Pass only the child
+command's arguments through the library's `args` option, leaving out the leading
+CLI separator `--`. `runLoggedProcess` passes those arguments to the child unchanged.
 
 ## Publishing
 
