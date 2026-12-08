@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Writable } from 'node:stream';
@@ -17,6 +17,7 @@ const fs = vi.hoisted(() => ({
       (fd: number, buffer: Buffer, offset?: number, length?: number) => number
     >(),
   closeSync: vi.fn<(fd: number) => void>(),
+  openSync: vi.fn<(path: string, flags: string) => number>(),
 }));
 
 vi.mock('node:fs', async (importOriginal) => ({
@@ -29,6 +30,7 @@ beforeEach(async () => {
   vi.resetAllMocks();
   fs.writeSync.mockImplementation(actual.writeSync);
   fs.closeSync.mockImplementation(actual.closeSync);
+  fs.openSync.mockImplementation(actual.openSync);
 });
 
 it('uses actual UTF-8 bytes for exact fit and rotates only between records', () => {
@@ -137,6 +139,55 @@ it('reports a JSONL I/O failure and closes both sinks once', async () => {
 
   expect(result.exitCode).toBe(1);
   expect(stderr).toContain('simulated JSONL write error');
+  expect(fs.closeSync).toHaveBeenCalledTimes(2);
+  expect(new Set(fs.closeSync.mock.calls.flat()).size).toBe(2);
+});
+
+it('notifies after rename and closes only live descriptors if reopening fails', async () => {
+  const actual = await vi.importActual<typeof import('node:fs')>('node:fs');
+  let jsonlOpens = 0;
+  fs.openSync.mockImplementation((path, flags) => {
+    if (path.endsWith('.jsonl') && ++jsonlOpens === 2) {
+      throw new Error('simulated ENOSPC while reopening JSONL');
+    }
+    return actual.openSync(path, flags);
+  });
+  const cwd = mkdtempSync(join(tmpdir(), 'devlog-reopen-error-'));
+  let stderr = '';
+  const result = await runLoggedProcess({
+    label: 'test',
+    command: process.execPath,
+    args: [
+      '-e',
+      'console.log("first"); console.log("second"); console.log("third");',
+    ],
+    cwd,
+    logPath: 'test.log',
+    maxBytes: 512,
+    terminalStdout: new Writable({
+      write(_chunk, _encoding, done) {
+        done();
+      },
+    }),
+    terminalStderr: new Writable({
+      write(chunk, _encoding, done) {
+        stderr += chunk.toString();
+        done();
+      },
+    }),
+  });
+
+  expect(result.exitCode).toBe(1);
+  expect(jsonlOpens).toBe(2);
+  const archives = readdirSync(cwd).filter((name) => name.endsWith('.jsonl'));
+  expect(archives).toHaveLength(1);
+  const notices = stderr
+    .split('\n')
+    .filter((line) => line.includes('rotated jsonl log to '));
+  expect(notices).toEqual(
+    archives.map((name) => `[test] rotated jsonl log to ${join(cwd, name)}`),
+  );
+  expect(stderr).toContain('simulated ENOSPC');
   expect(fs.closeSync).toHaveBeenCalledTimes(2);
   expect(new Set(fs.closeSync.mock.calls.flat()).size).toBe(2);
 });

@@ -13,7 +13,7 @@ import { dirname, parse, resolve } from 'node:path';
 
 export type LogSink = {
   path: string;
-  fileDescriptor: number;
+  fileDescriptor: number | undefined;
   bytesWritten: number;
 };
 
@@ -103,22 +103,32 @@ export function createLogSink(
 }
 
 export function closeLogSink(sink: LogSink): void {
-  closeSync(sink.fileDescriptor);
+  const descriptor = sink.fileDescriptor;
+  if (descriptor == null) return;
+  sink.fileDescriptor = undefined;
+  closeSync(descriptor);
+}
+
+function logDescriptor(sink: LogSink): number {
+  if (sink.fileDescriptor == null) throw new Error('Log sink is closed');
+  return sink.fileDescriptor;
 }
 
 export function rotateLogSink(
   sink: LogSink,
   maxRotatedFiles: number,
+  onRotate?: (path: string) => void,
 ): string | undefined {
   if (sink.bytesWritten === 0) return undefined;
 
-  closeSync(sink.fileDescriptor);
+  closeLogSink(sink);
   const rotatedPath = buildRotatedLogPath(sink.path);
   renameSync(sink.path, rotatedPath);
+  sink.bytesWritten = 0;
+  onRotate?.(rotatedPath);
   pruneRotatedLogs(sink.path, maxRotatedFiles, rotatedPath);
 
   sink.fileDescriptor = openSync(sink.path, 'w');
-  sink.bytesWritten = 0;
 
   return rotatedPath;
 }
@@ -144,7 +154,7 @@ export function writeToLogSink(
       buffer.length - offset,
     );
     const chunk = buffer.subarray(offset, offset + writableBytes);
-    writeSync(sink.fileDescriptor, chunk);
+    writeSync(logDescriptor(sink), chunk);
     sink.bytesWritten += chunk.length;
     offset += chunk.length;
   }
@@ -164,14 +174,14 @@ export function writeJsonlEntry(
 
   // Rotate only between entries so that JSON lines are never split.
   if (sink.bytesWritten > 0 && sink.bytesWritten + buffer.length > maxBytes) {
-    rotatedPath = rotateLogSink(sink, maxRotatedFiles);
-    if (rotatedPath != null) onRotate?.(rotatedPath);
+    rotatedPath = rotateLogSink(sink, maxRotatedFiles, onRotate);
   }
 
+  const descriptor = logDescriptor(sink);
   let offset = 0;
   while (offset < buffer.length) {
     const written = writeSync(
-      sink.fileDescriptor,
+      descriptor,
       buffer,
       offset,
       buffer.length - offset,
