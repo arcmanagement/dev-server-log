@@ -183,4 +183,40 @@ describe('runLoggedProcess', () => {
       files.filter((file) => /^app\.\d{4}-.+Z(?:-\d+)*\.jsonl$/.test(file)),
     ).toHaveLength(1);
   });
+
+  it('keeps extensionless logs with impossible rotation names', async () => {
+    const cwd = tempDir();
+    const unrelatedLogs = [
+      'app.2026-12-08T09-00-00-000Z-0',
+      'app.2026-12-08T09-00-00-000Z-01',
+      'app.2026-02-30T09-00-00-000Z',
+      'app.2026-12-08T24-00-00-000Z',
+    ];
+    for (const file of unrelatedLogs) {
+      writeFileSync(join(cwd, file), 'keep\n');
+    }
+
+    for (let run = 0; run < 3; run += 1) {
+      await runLoggedProcess({
+        args: ['-e', 'console.log("run")'],
+        command: process.execPath,
+        cwd,
+        label: 'app',
+        logPath: 'app',
+        maxRotatedFiles: 1,
+        terminalStderr: new MemoryWritable(),
+        terminalStdout: new MemoryWritable(),
+      });
+    }
+
+    for (const file of unrelatedLogs) {
+      expect(readFileSync(join(cwd, file), 'utf8')).toBe('keep\n');
+    }
+    const rotations = readdirSync(cwd).filter(
+      (file) =>
+        /^app\.\d{4}-.+Z(?:-[1-9]\d*){0,2}$/.test(file) &&
+        !unrelatedLogs.includes(file),
+    );
+    expect(rotations).toHaveLength(1);
+  });
 });

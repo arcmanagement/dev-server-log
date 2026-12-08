@@ -28,7 +28,19 @@ function escapeRegExp(text: string): string {
 function createRotatedLogPattern(logPath: string): RegExp {
   const parsed = parse(logPath);
   return new RegExp(
-    `^${escapeRegExp(parsed.name)}\\.\\d{4}-\\d{2}-\\d{2}T\\d{2}-\\d{2}-\\d{2}-\\d{3}Z(?:-\\d+){0,2}${escapeRegExp(parsed.ext)}$`,
+    `^${escapeRegExp(parsed.name)}\\.(\\d{4}-\\d{2}-\\d{2}T\\d{2})-(\\d{2})-(\\d{2})-(\\d{3})Z(?:-[1-9]\\d*){0,2}${escapeRegExp(parsed.ext)}$`,
+  );
+}
+
+function isRotatedLogName(name: string, pattern: RegExp): boolean {
+  const match = pattern.exec(name);
+  if (match == null || match[0] !== name) return false;
+
+  const [, dateAndHour, minute, second, millisecond] = match;
+  const iso = `${dateAndHour}:${minute}:${second}.${millisecond}Z`;
+  const timestamp = new Date(iso);
+  return (
+    Number.isFinite(timestamp.getTime()) && timestamp.toISOString() === iso
   );
 }
 
@@ -66,7 +78,10 @@ export function pruneRotatedLogs(
   const protectedLogPath =
     protectedPath == null ? undefined : resolve(protectedPath);
   const rotatedLogs = readdirSync(parsed.dir, { withFileTypes: true })
-    .filter((entry) => entry.isFile() && rotatedLogPattern.test(entry.name))
+    .filter(
+      (entry) =>
+        entry.isFile() && isRotatedLogName(entry.name, rotatedLogPattern),
+    )
     .map((entry) => resolve(parsed.dir, entry.name))
     .map((path) => ({
       path,
