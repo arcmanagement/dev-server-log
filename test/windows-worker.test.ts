@@ -1,5 +1,5 @@
 import { once } from 'node:events';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
@@ -62,3 +62,52 @@ it('streams stderr for a relative Windows batch file in a worker cwd', async () 
     rmSync(cwd, { recursive: true, force: true });
   }
 });
+
+it.runIf(process.platform === 'win32')(
+  'runs a relative batch file in a worker with a separate cwd on Windows',
+  async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'devlog-windows-native-'));
+    writeFileSync(
+      join(cwd, 'worker fixture.cmd'),
+      '@echo off\r\n1>&2 echo worker stderr\r\nexit /b 7\r\n',
+    );
+    const worker = new Worker(
+      `
+        const { Writable } = require('node:stream');
+        const { parentPort, workerData } = require('node:worker_threads');
+        const terminal = new Writable({ write(_chunk, _encoding, done) { done(); } });
+        import(workerData.moduleUrl).then(async ({ runLoggedProcess }) => {
+          const result = await runLoggedProcess({
+            label: 'worker', command: './worker fixture.cmd', cwd: workerData.cwd,
+            logPath: 'native.log', terminalStderr: terminal, terminalStdout: terminal,
+          });
+          parentPort.postMessage(result);
+        }).catch((error) => setImmediate(() => { throw error; }));
+      `,
+      {
+        eval: true,
+        workerData: {
+          cwd,
+          moduleUrl: new URL('../dist/index.js', import.meta.url).href,
+        },
+      },
+    );
+
+    try {
+      const [result] = await once(worker, 'message');
+      expect(result).toMatchObject({ code: 7, exitCode: 7 });
+      const records: unknown = readFileSync(join(cwd, 'native.jsonl'), 'utf8')
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line));
+      expect(records).toMatchObject([
+        { event: 'start', command: './worker fixture.cmd' },
+        { event: 'output', stream: 'stderr', message: 'worker stderr' },
+        { event: 'exit', code: 7 },
+      ]);
+    } finally {
+      await worker.terminate();
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  },
+);

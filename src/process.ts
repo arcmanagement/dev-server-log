@@ -55,7 +55,13 @@ export async function runLoggedProcess({
   const logMaxBytes = resolveLogMaxBytes(env, maxBytes);
   const logMaxRotatedFiles = resolveLogMaxRotatedFiles(env, maxRotatedFiles);
   const logSink = createLogSink(resolvedLogPath, logMaxRotatedFiles);
-  const jsonlSink = createLogSink(resolvedJsonlPath, logMaxRotatedFiles);
+  let jsonlSink: ReturnType<typeof createLogSink>;
+  try {
+    jsonlSink = createLogSink(resolvedJsonlPath, logMaxRotatedFiles);
+  } catch (error) {
+    closeLogSink(logSink);
+    throw error;
+  }
   const outputBuffers: Record<LogStream, string> = {
     stderr: '',
     stdout: '',
@@ -64,7 +70,10 @@ export async function runLoggedProcess({
     stderr: new StringDecoder('utf8'),
     stdout: new StringDecoder('utf8'),
   };
-  let pendingJsonl: Record<string, unknown>[] | undefined;
+  let pendingJsonl: Record<string, unknown>[] | undefined = [];
+  let awaitingWindowsLookup = false;
+  let didStart = false;
+  const startedAt = new Date().toISOString();
 
   const writePlainLog = (data: Buffer | string) => {
     for (const rotatedPath of writeToLogSink(
@@ -105,12 +114,25 @@ export async function runLoggedProcess({
     else pendingJsonl.push(record);
   };
 
-  const flushPendingJsonl = (includeOutput: boolean) => {
+  const confirmStart = () => {
+    if (didStart) return;
+    didStart = true;
+    appendJsonl({
+      timestamp: startedAt,
+      label,
+      event: 'start',
+      command,
+      args,
+      cwd,
+      logPath: resolvedLogPath,
+      jsonlPath: resolvedJsonlPath,
+      logMaxBytes,
+      logMaxRotatedFiles,
+    });
+
     const records = pendingJsonl;
     pendingJsonl = undefined;
-    for (const record of records ?? []) {
-      if (includeOutput || record.event !== 'output') appendJsonl(record);
-    }
+    for (const record of records ?? []) appendJsonl(record);
   };
 
   const writeLifecycleLog = (
@@ -159,45 +181,21 @@ export async function runLoggedProcess({
     }
   };
 
-  writePlainLog(`[${new Date().toISOString()}] ${label} started\n`);
-  writePlainLog(`$ ${formatCommand(command, args)}\n`);
-  writePlainLog(`log max bytes: ${logMaxBytes}\n`);
-  writePlainLog(`log max rotated files: ${logMaxRotatedFiles}\n\n`);
-  writeJsonl({
-    event: 'start',
-    command,
-    args,
-    cwd,
-    logPath: resolvedLogPath,
-    jsonlPath: resolvedJsonlPath,
-    logMaxBytes,
-    logMaxRotatedFiles,
-  });
-  terminalStderr.write(
-    `[${label}] writing logs to ${resolvedLogPath} and ${resolvedJsonlPath} (max ${logMaxBytes} bytes, ${logMaxRotatedFiles} rotated files)\n`,
-  );
-
-  return await new Promise<RunLoggedProcessResult>((resolveResult) => {
-    const windows = process.platform === 'win32';
-    // Worker threads cannot change cwd for cross-spawn's command lookup.
-    // An explicit relative path is still relative to the child's cwd.
-    const spawnCommand =
-      windows && /[\\/]/.test(command) && !isAbsolute(command)
-        ? resolve(cwd, command)
-        : command;
-    if (
-      windows &&
-      windowsCommandLookup._parse(spawnCommand, args, { cwd, env }).file == null
-    ) {
-      // cmd.exe can emit a lookup diagnostic before cross-spawn reports ENOENT.
-      pendingJsonl = [];
-    }
-    const child = spawn(spawnCommand, args, {
-      cwd,
-      env,
-      stdio: ['inherit', 'pipe', 'pipe'],
-    });
+  return await new Promise<RunLoggedProcessResult>((done, reject) => {
+    let child: ReturnType<typeof spawn>;
     let didFinish = false;
+
+    const cleanup = () => {
+      if (didFinish) return;
+      didFinish = true;
+      process.off('SIGINT', handleSigint);
+      process.off('SIGTERM', handleSigterm);
+      try {
+        closeLogSink(logSink);
+      } finally {
+        closeLogSink(jsonlSink);
+      }
+    };
 
     const finish = (
       code: number | null,
@@ -205,12 +203,8 @@ export async function runLoggedProcess({
       exitCode: number,
     ) => {
       if (didFinish) return;
-      didFinish = true;
-      process.off('SIGINT', handleSigint);
-      process.off('SIGTERM', handleSigterm);
-      closeLogSink(logSink);
-      closeLogSink(jsonlSink);
-      resolveResult({
+      cleanup();
+      done({
         code,
         exitCode,
         jsonlPath: resolvedJsonlPath,
@@ -232,9 +226,75 @@ export async function runLoggedProcess({
       handleSignal('SIGTERM');
     };
 
+    const reportError = (error: unknown) => {
+      const { message, name } =
+        error instanceof Error ? error : new Error(String(error));
+      terminalStderr.write(`${message}\n`);
+      writeLifecycleLog('error', `failed: ${message}`, {
+        errorName: name,
+        errorMessage: message,
+      });
+    };
+
+    const failToStart = (error: unknown) => {
+      pendingJsonl = undefined;
+      reportError(error);
+      finish(null, null, 1);
+    };
+
+    try {
+      writePlainLog(`[${startedAt}] ${label} started\n`);
+      writePlainLog(`$ ${formatCommand(command, args)}\n`);
+      writePlainLog(`log max bytes: ${logMaxBytes}\n`);
+      writePlainLog(`log max rotated files: ${logMaxRotatedFiles}\n\n`);
+      terminalStderr.write(
+        `[${label}] writing logs to ${resolvedLogPath} and ${resolvedJsonlPath} (max ${logMaxBytes} bytes, ${logMaxRotatedFiles} rotated files)\n`,
+      );
+    } catch (error) {
+      cleanup();
+      reject(error);
+      return;
+    }
+
+    let spawnCommand = command;
+    try {
+      const windows = process.platform === 'win32';
+      // Worker threads cannot change cwd for cross-spawn's command lookup.
+      // An explicit relative path is still relative to the child's cwd.
+      if (windows && /[\\/]/.test(command) && !isAbsolute(command)) {
+        spawnCommand = resolve(cwd, command);
+      }
+      if (
+        windows &&
+        windowsCommandLookup._parse(spawnCommand, args, { cwd, env }).file ==
+          null
+      ) {
+        // A shell starting is not proof that the requested command started.
+        awaitingWindowsLookup = true;
+      }
+      child = spawn(spawnCommand, args, {
+        cwd,
+        env,
+        stdio: ['inherit', 'pipe', 'pipe'],
+      });
+    } catch (error) {
+      if (error instanceof TypeError || error instanceof RangeError) {
+        cleanup();
+        reject(error);
+      } else {
+        failToStart(error);
+      }
+      return;
+    }
+
+    const confirmUnambiguousStart = () => {
+      if (!didFinish && !awaitingWindowsLookup) confirmStart();
+    };
+    child.once('spawn', confirmUnambiguousStart);
+
     child.stdout?.on('data', (data: Buffer) => {
       if (didFinish) return;
-      flushPendingJsonl(true);
+      confirmUnambiguousStart();
       terminalStdout.write(data);
       writePlainLog(data);
       writeOutputJsonl('stdout', data);
@@ -242,6 +302,7 @@ export async function runLoggedProcess({
 
     child.stderr?.on('data', (data: Buffer) => {
       if (didFinish) return;
+      confirmUnambiguousStart();
       terminalStderr.write(data);
       writePlainLog(data);
       writeOutputJsonl('stderr', data);
@@ -254,21 +315,21 @@ export async function runLoggedProcess({
         child.pid == null ||
         (spawnError.code === 'ENOENT' &&
           spawnError.syscall === `spawn ${spawnCommand}`);
-      if (failedToStart) flushPendingJsonl(false);
-      terminalStderr.write(`${error.message}\n`);
-      writeLifecycleLog('error', `failed: ${error.message}`, {
-        errorName: error.name,
-        errorMessage: error.message,
-      });
-      // cross-spawn can report a missing Windows command after starting cmd.exe.
       // A signal or IPC error on a running child must still wait for 'close'.
-      if (failedToStart) finish(null, null, 1);
+      if (failedToStart) {
+        failToStart(error);
+      } else {
+        confirmStart();
+        reportError(error);
+      }
     });
 
-    child.once('exit', () => flushPendingJsonl(true));
+    child.once('exit', () => {
+      if (!didFinish) confirmStart();
+    });
     child.on('close', (code, signal) => {
       if (didFinish) return;
-      flushPendingJsonl(true);
+      confirmStart();
       flushOutputJsonl();
       const exitDescription =
         signal == null ? `code ${code ?? 0}` : `signal ${signal}`;

@@ -1,12 +1,13 @@
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough, Writable } from 'node:stream';
 import spawn from 'cross-spawn';
-import { expect, it, vi } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 
 import { runLoggedProcess } from '../src/process.js';
+import { closeLogSink, createLogSink } from '../src/rotation.js';
 import type { JsonlLogEntry } from '../src/types.js';
 
 const lookup = vi.hoisted(() => vi.fn<() => { file?: string }>());
@@ -14,9 +15,99 @@ vi.mock('cross-spawn', () => ({
   default: Object.assign(vi.fn(), { _parse: lookup }),
 }));
 
+vi.mock('../src/rotation.js', async (importOriginal) => {
+  const rotation = await importOriginal<typeof import('../src/rotation.js')>();
+  return {
+    ...rotation,
+    closeLogSink: vi.fn(rotation.closeLogSink),
+    createLogSink: vi.fn(rotation.createLogSink),
+  };
+});
+
+const directories: string[] = [];
+const tempDirectory = () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'dev-server-log-startup-'));
+  directories.push(cwd);
+  return cwd;
+};
+afterEach(() => {
+  vi.clearAllMocks();
+  for (const cwd of directories.splice(0))
+    rmSync(cwd, { recursive: true, force: true });
+});
+
+const terminal = () =>
+  new Writable({
+    write(_chunk, _encoding, done) {
+      done();
+    },
+  });
+
+const startFixture = (cwd: string) =>
+  runLoggedProcess({
+    command: 'fixture-command',
+    cwd,
+    label: 'fixture',
+    logPath: 'test.log',
+    terminalStderr: terminal(),
+    terminalStdout: terminal(),
+  });
+
+const readEntries = (cwd: string): JsonlLogEntry[] =>
+  readFileSync(join(cwd, 'test.jsonl'), 'utf8')
+    .trim()
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as JsonlLogEntry);
+
+it('handles a synchronous startup error and finalizes each sink once', async () => {
+  const cwd = tempDirectory();
+  vi.mocked(spawn).mockImplementationOnce(() => {
+    throw new Error('startup failed');
+  });
+
+  await expect(startFixture(cwd)).resolves.toMatchObject({
+    code: null,
+    exitCode: 1,
+    signal: null,
+  });
+  expect(readEntries(cwd)).toMatchObject([
+    { event: 'error', errorMessage: 'startup failed' },
+  ]);
+  const closed = vi.mocked(closeLogSink).mock.calls.map(([sink]) => sink.path);
+  expect(closed).toEqual([join(cwd, 'test.log'), join(cwd, 'test.jsonl')]);
+});
+
+it('keeps invalid caller input as a rejection and closes the initialized sinks', async () => {
+  const cwd = tempDirectory();
+  const invalid = new TypeError('invalid spawn argument');
+  vi.mocked(spawn).mockImplementationOnce(() => {
+    throw invalid;
+  });
+
+  await expect(startFixture(cwd)).rejects.toBe(invalid);
+  expect(readEntries(cwd)).toEqual([]);
+  expect(closeLogSink).toHaveBeenCalledTimes(2);
+});
+
+it('closes the plain sink if the JSONL sink cannot be initialized', async () => {
+  const cwd = tempDirectory();
+  const failed = new Error('cannot initialize JSONL');
+  const create = vi.mocked(createLogSink);
+  const original = create.getMockImplementation();
+  if (!original) throw new Error('Expected the real sink initializer');
+  create.mockImplementationOnce(original).mockImplementationOnce(() => {
+    throw failed;
+  });
+
+  await expect(startFixture(cwd)).rejects.toBe(failed);
+  expect(closeLogSink).toHaveBeenCalledTimes(1);
+  expect(spawn).not.toHaveBeenCalled();
+});
+
 it.each([
-  ['spawn missing-command', null, 1, ['start', 'error']],
-  ['kill', 7, 7, ['start', 'error', 'output', 'exit']],
+  ['spawn missing-command', null, 1, ['error']],
+  ['kill', 7, 7, ['start', 'error', 'output', 'output', 'exit']],
 ] as const)('handles ENOENT from %s when the child has a pid', async (syscall, code, exitCode, events) => {
   lookup.mockReturnValue(syscall === 'kill' ? { file: 'worker.cmd' } : {});
   const child = Object.assign(new EventEmitter(), {
@@ -28,7 +119,7 @@ it.each([
     child as unknown as ReturnType<typeof spawn>,
   );
 
-  const cwd = mkdtempSync(join(tmpdir(), 'dev-server-log-spawn-error-'));
+  const cwd = tempDirectory();
   const terminal = new Writable({
     write(_chunk, _encoding, callback) {
       callback();
@@ -45,26 +136,44 @@ it.each([
       terminalStderr: terminal,
       terminalStdout: terminal,
     });
+    const settled = vi.fn();
+    void run.then(settled);
     child.emit(
       'error',
       Object.assign(new Error('ENOENT'), { code: 'ENOENT', syscall }),
     );
-    child.stdout.write('trailing output\n');
+    if (syscall === 'kill') {
+      await Promise.resolve();
+      expect(closeLogSink).not.toHaveBeenCalled();
+      expect(settled).not.toHaveBeenCalled();
+    }
+    child.stdout.write('trailing output');
+    child.emit('exit', 7, null);
+    child.stderr.write('trailing stderr');
+    child.emit('close', 7, null);
     child.emit('close', 7, null);
 
     expect(await run).toMatchObject({ code, exitCode, signal: null });
+    expect(settled).toHaveBeenCalledTimes(1);
+    expect(closeLogSink).toHaveBeenCalledTimes(2);
     const entries = readFileSync(join(cwd, 'test.jsonl'), 'utf8')
       .trim()
       .split('\n')
       .map((line) => JSON.parse(line) as JsonlLogEntry);
     expect(entries.map((entry) => entry.event)).toEqual(events);
+    if (syscall === 'kill') {
+      expect(entries.slice(2, 4)).toMatchObject([
+        { stream: 'stdout', message: 'trailing output' },
+        { stream: 'stderr', message: 'trailing stderr' },
+      ]);
+    }
   } finally {
     if (platform != null) Object.defineProperty(process, 'platform', platform);
   }
 });
 
 it.each([
-  ['missing-command', undefined, true, null, 1, ['start', 'error']],
+  ['missing-command', undefined, true, null, 1, ['error']],
   [
     'worker',
     'C:/tools/worker.cmd',
@@ -83,7 +192,7 @@ it.each([
     child as unknown as ReturnType<typeof spawn>,
   );
   lookup.mockReturnValue(file == null ? {} : { file });
-  const cwd = mkdtempSync(join(tmpdir(), 'dev-server-log-windows-lookup-'));
+  const cwd = tempDirectory();
   const terminal = new Writable({
     write(_chunk, _encoding, callback) {
       callback();
@@ -94,6 +203,7 @@ it.each([
     readFileSync(join(cwd, 'test.jsonl'), 'utf8')
       .trim()
       .split('\n')
+      .filter(Boolean)
       .map((line) => JSON.parse(line) as JsonlLogEntry);
   Object.defineProperty(process, 'platform', { value: 'win32' });
   try {
@@ -109,7 +219,8 @@ it.each([
       missing ? 'cmd.exe: command not found\r\n' : 'worker stderr\r\n',
     );
     if (missing) {
-      expect(readEntries().map((entry) => entry.event)).toEqual(['start']);
+      child.stdout.write('shell output\r\n');
+      expect(readEntries()).toEqual([]);
       child.emit(
         'error',
         Object.assign(new Error('ENOENT'), {
