@@ -1,0 +1,142 @@
+import { mkdtempSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Writable } from 'node:stream';
+import { beforeEach, expect, it, vi } from 'vitest';
+
+import { runLoggedProcess } from '../src/process.js';
+import {
+  closeLogSink,
+  createLogSink,
+  writeJsonlEntry,
+} from '../src/rotation.js';
+
+const fs = vi.hoisted(() => ({
+  writeSync:
+    vi.fn<
+      (fd: number, buffer: Buffer, offset?: number, length?: number) => number
+    >(),
+  closeSync: vi.fn<(fd: number) => void>(),
+}));
+
+vi.mock('node:fs', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('node:fs')>()),
+  ...fs,
+}));
+
+beforeEach(async () => {
+  const actual = await vi.importActual<typeof import('node:fs')>('node:fs');
+  vi.resetAllMocks();
+  fs.writeSync.mockImplementation(actual.writeSync);
+  fs.closeSync.mockImplementation(actual.closeSync);
+});
+
+it('uses actual UTF-8 bytes for exact fit and rotates only between records', () => {
+  const path = join(mkdtempSync(join(tmpdir(), 'devlog-bytes-')), 'test.jsonl');
+  const entry = { message: '日本語' };
+  const line = `${JSON.stringify(entry)}\n`;
+  const bytes = Buffer.byteLength(line);
+  const sink = createLogSink(path, 5);
+
+  try {
+    expect(writeJsonlEntry(sink, entry, bytes * 2, 5)).toBeUndefined();
+    expect(writeJsonlEntry(sink, entry, bytes * 2, 5)).toBeUndefined();
+    expect(sink.bytesWritten).toBe(bytes * 2);
+    const archive = writeJsonlEntry(sink, entry, bytes * 2, 5);
+    expect(archive).toBeDefined();
+    expect(readFileSync(archive ?? '', 'utf8')).toBe(line.repeat(2));
+
+    const oversized = { message: '小'.repeat(bytes) };
+    const oversizedLine = `${JSON.stringify(oversized)}\n`;
+    expect(writeJsonlEntry(sink, oversized, bytes * 2, 5)).toBeDefined();
+    expect(readFileSync(path, 'utf8')).toBe(oversizedLine);
+    expect(sink.bytesWritten).toBe(Buffer.byteLength(oversizedLine));
+  } finally {
+    closeLogSink(sink);
+  }
+});
+
+it('continues short writes within the same JSONL record and counts only written bytes', () => {
+  const sink = { path: 'synthetic.jsonl', fileDescriptor: 42, bytesWritten: 0 };
+  const entry = { message: '文字' };
+  const buffer = Buffer.from(`${JSON.stringify(entry)}\n`);
+  fs.writeSync.mockReturnValueOnce(3).mockReturnValueOnce(buffer.length - 3);
+
+  expect(writeJsonlEntry(sink, entry, buffer.length, 0)).toBeUndefined();
+  expect(fs.writeSync.mock.calls).toEqual([
+    [42, buffer, 0, buffer.length],
+    [42, buffer, 3, buffer.length - 3],
+  ]);
+  expect(sink.bytesWritten).toBe(buffer.length);
+});
+
+it('keeps the partial byte count when a write makes no progress', () => {
+  const sink = { path: 'synthetic.jsonl', fileDescriptor: 42, bytesWritten: 2 };
+  fs.writeSync.mockReturnValueOnce(3).mockReturnValueOnce(0);
+  expect(() => writeJsonlEntry(sink, { message: '文字' }, 100, 0)).toThrow(
+    'JSONL write made no progress',
+  );
+  expect(sink.bytesWritten).toBe(5);
+});
+
+it('reports the archive even when the append that triggered rotation fails', () => {
+  const path = join(
+    mkdtempSync(join(tmpdir(), 'devlog-rotate-')),
+    'test.jsonl',
+  );
+  const sink = createLogSink(path, 2);
+  const notify = vi.fn<(path: string) => void>();
+  try {
+    writeJsonlEntry(sink, { message: 'first' }, 1, 2, notify);
+    fs.writeSync.mockImplementationOnce(() => {
+      throw new Error('simulated JSONL write error');
+    });
+    expect(() =>
+      writeJsonlEntry(sink, { message: 'second' }, 1, 2, notify),
+    ).toThrow('simulated JSONL write error');
+    expect(notify).toHaveBeenCalledTimes(1);
+    const archivedPath = notify.mock.calls[0]?.[0];
+    expect(archivedPath).toBeDefined();
+    expect(readFileSync(archivedPath ?? '', 'utf8')).toBe(
+      '{"message":"first"}\n',
+    );
+    expect(readFileSync(path, 'utf8')).toBe('');
+    expect(sink.bytesWritten).toBe(0);
+  } finally {
+    closeLogSink(sink);
+  }
+});
+
+it('reports a JSONL I/O failure and closes both sinks once', async () => {
+  const actual = await vi.importActual<typeof import('node:fs')>('node:fs');
+  fs.writeSync.mockImplementation((fd, buffer, offset, length) => {
+    if (buffer.includes(Buffer.from('"event":"output"'))) {
+      throw new Error('simulated JSONL write error');
+    }
+    return actual.writeSync(fd, buffer, offset, length);
+  });
+  let stderr = '';
+  const result = await runLoggedProcess({
+    label: 'test',
+    command: process.execPath,
+    args: ['-e', 'console.log("sample")'],
+    cwd: mkdtempSync(join(tmpdir(), 'devlog-write-error-')),
+    logPath: 'test.log',
+    terminalStdout: new Writable({
+      write(_chunk, _encoding, done) {
+        done();
+      },
+    }),
+    terminalStderr: new Writable({
+      write(chunk, _encoding, done) {
+        stderr += chunk.toString();
+        done();
+      },
+    }),
+  });
+
+  expect(result.exitCode).toBe(1);
+  expect(stderr).toContain('simulated JSONL write error');
+  expect(fs.closeSync).toHaveBeenCalledTimes(2);
+  expect(new Set(fs.closeSync.mock.calls.flat()).size).toBe(2);
+});

@@ -1,4 +1,4 @@
-import { mkdtempSync, readdirSync, readFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Writable } from 'node:stream';
@@ -84,6 +84,84 @@ describe('runLoggedProcess', () => {
     expect(entries).toContainEqual(
       expect.objectContaining({ event: 'exit', exitCode: 0 }),
     );
+  });
+
+  it.each([
+    0, 8,
+  ])('reports each append rotation, including at close, with retention %i', async (limit) => {
+    const cwd = tempDir();
+    const stderr = new MemoryWritable();
+    const result = await runLoggedProcess({
+      args: [
+        '-e',
+        'process.stdout.write("行" + String.fromCharCode(10) + "末尾")',
+      ],
+      command: process.execPath,
+      cwd,
+      label: 'test',
+      logPath: 'records.log',
+      maxBytes: 32,
+      maxRotatedFiles: limit,
+      terminalStderr: stderr,
+      terminalStdout: new MemoryWritable(),
+    });
+
+    expect(result.exitCode).toBe(0);
+    const noticePrefix = '[test] rotated jsonl log to ';
+    const notices = stderr
+      .text()
+      .split('\n')
+      .filter((line) => line.startsWith(noticePrefix))
+      .map((line) => line.slice(noticePrefix.length));
+    expect(notices).toHaveLength(3);
+    expect(new Set(notices).size).toBe(3);
+    const archives = readdirSync(cwd)
+      .filter(
+        (name) =>
+          name.startsWith('records.') &&
+          name.endsWith('.jsonl') &&
+          name !== 'records.jsonl',
+      )
+      .map((name) => join(cwd, name));
+    expect(readJsonl(result.jsonlPath)).toMatchObject([
+      { event: 'exit', exitCode: 0 },
+    ]);
+    if (limit === 0) {
+      expect(archives).toEqual([]);
+    } else {
+      expect([...notices].sort()).toEqual(archives.sort());
+      expect(notices.flatMap((path) => readJsonl(path))).toMatchObject([
+        { event: 'start' },
+        { event: 'output', message: '行' },
+        { event: 'output', message: '末尾' },
+      ]);
+    }
+  });
+
+  it('does not report a JSONL rotation for a startup backup', async () => {
+    const cwd = tempDir();
+    writeFileSync(join(cwd, 'records.jsonl'), '{"previous":true}\n');
+    const stderr = new MemoryWritable();
+    const result = await runLoggedProcess({
+      args: ['-e', 'process.stdout.write("small")'],
+      command: process.execPath,
+      cwd,
+      label: 'test',
+      logPath: 'records.log',
+      maxBytes: 4096,
+      terminalStderr: stderr,
+      terminalStdout: new MemoryWritable(),
+    });
+    expect(result.exitCode).toBe(0);
+    expect(stderr.text()).not.toContain('rotated jsonl log');
+    expect(
+      readdirSync(cwd).filter((name) => name.endsWith('.jsonl')),
+    ).toHaveLength(2);
+    expect(readJsonl(result.jsonlPath).map((entry) => entry.event)).toEqual([
+      'start',
+      'output',
+      'exit',
+    ]);
   });
 
   it('returns the child exit code', async () => {

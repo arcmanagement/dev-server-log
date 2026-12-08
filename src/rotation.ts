@@ -157,6 +157,7 @@ export function writeJsonlEntry(
   entry: Record<string, unknown>,
   maxBytes: number,
   maxRotatedFiles: number,
+  onRotate?: (path: string) => void,
 ): string | undefined {
   const buffer = Buffer.from(`${JSON.stringify(entry)}\n`);
   let rotatedPath: string | undefined;
@@ -164,10 +165,21 @@ export function writeJsonlEntry(
   // Rotate only between entries so that JSON lines are never split.
   if (sink.bytesWritten > 0 && sink.bytesWritten + buffer.length > maxBytes) {
     rotatedPath = rotateLogSink(sink, maxRotatedFiles);
+    if (rotatedPath != null) onRotate?.(rotatedPath);
   }
 
-  writeSync(sink.fileDescriptor, buffer);
-  sink.bytesWritten += buffer.length;
+  let offset = 0;
+  while (offset < buffer.length) {
+    const written = writeSync(
+      sink.fileDescriptor,
+      buffer,
+      offset,
+      buffer.length - offset,
+    );
+    if (written === 0) throw new Error('JSONL write made no progress');
+    offset += written;
+    sink.bytesWritten += written;
+  }
 
   return rotatedPath;
 }
