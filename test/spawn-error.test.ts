@@ -12,7 +12,7 @@ import { runLoggedProcess } from '../src/process.js';
 import { closeLogSink, createLogSink } from '../src/rotation.js';
 import type { JsonlLogEntry } from '../src/types.js';
 
-const lookup = vi.hoisted(() => vi.fn<() => { file?: string }>());
+const lookup = vi.hoisted(() => vi.fn<() => { file?: string }>(() => ({})));
 vi.mock('cross-spawn', () => ({
   default: Object.assign(vi.fn(), { _parse: lookup }),
 }));
@@ -34,6 +34,7 @@ const tempDirectory = () => {
 };
 afterEach(() => {
   vi.clearAllMocks();
+  lookup.mockReset();
   for (const cwd of directories.splice(0))
     rmSync(cwd, { recursive: true, force: true });
 });

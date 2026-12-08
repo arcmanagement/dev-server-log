@@ -5,7 +5,10 @@ import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { expect, it } from 'vitest';
 
-it('streams stderr for a relative Windows batch file in a worker cwd', async () => {
+it.each([
+  './stderr-only.cmd',
+  'stderr-only.cmd',
+])('streams stderr and stdout for %s in a Windows worker cwd', async (command) => {
   const cwd = mkdtempSync(join(tmpdir(), 'devlog-windows-worker-'));
   writeFileSync(join(cwd, 'stderr-only.cmd'), '@echo off\r\n');
   // Use the actual cross-spawn Windows lookup in a worker thread. Stub only
@@ -26,14 +29,15 @@ it('streams stderr for a relative Windows batch file in a worker cwd', async () 
       require('node:child_process').spawn = () => child;
       const terminal = new Writable({ write(_chunk, _encoding, done) { done(); } });
       const entries = () => readFileSync(join(workerData.cwd, 'worker.jsonl'), 'utf8')
-        .trim().split('\n').map((line) => JSON.parse(line));
+        .trim().split('\n').filter(Boolean).map((line) => JSON.parse(line));
 
       import(workerData.moduleUrl).then(async ({ runLoggedProcess }) => {
         const run = runLoggedProcess({
-          label: 'worker', command: './stderr-only.cmd', cwd: workerData.cwd,
+          label: 'worker', command: workerData.command, cwd: workerData.cwd,
           logPath: 'worker.log', terminalStderr: terminal, terminalStdout: terminal,
         });
         child.stderr.write('worker is running\r\n');
+        child.stdout.write('still running\r\n');
         const running = entries();
         child.emit('exit', 7, null);
         child.emit('close', 7, null);
@@ -44,6 +48,7 @@ it('streams stderr for a relative Windows batch file in a worker cwd', async () 
       eval: true,
       workerData: {
         cwd,
+        command,
         moduleUrl: new URL('../dist/index.js', import.meta.url).href,
       },
     },
@@ -52,8 +57,9 @@ it('streams stderr for a relative Windows batch file in a worker cwd', async () 
   try {
     const [{ running, complete, result }] = await once(worker, 'message');
     expect(running).toMatchObject([
-      { event: 'start', command: './stderr-only.cmd' },
+      { event: 'start', command },
       { event: 'output', stream: 'stderr', message: 'worker is running' },
+      { event: 'output', stream: 'stdout', message: 'still running' },
     ]);
     expect(complete).toMatchObject([...running, { event: 'exit', code: 7 }]);
     expect(result).toMatchObject({ code: 7, exitCode: 7 });
@@ -78,7 +84,7 @@ it.runIf(process.platform === 'win32')(
         const terminal = new Writable({ write(_chunk, _encoding, done) { done(); } });
         import(workerData.moduleUrl).then(async ({ runLoggedProcess }) => {
           const result = await runLoggedProcess({
-            label: 'worker', command: './worker fixture.cmd', cwd: workerData.cwd,
+            label: 'worker', command: 'worker fixture.cmd', cwd: workerData.cwd,
             logPath: 'native.log', terminalStderr: terminal, terminalStdout: terminal,
           });
           parentPort.postMessage(result);
@@ -101,7 +107,7 @@ it.runIf(process.platform === 'win32')(
         .split('\n')
         .map((line) => JSON.parse(line));
       expect(records).toMatchObject([
-        { event: 'start', command: './worker fixture.cmd' },
+        { event: 'start', command: 'worker fixture.cmd' },
         { event: 'output', stream: 'stderr', message: 'worker stderr' },
         { event: 'exit', code: 7 },
       ]);

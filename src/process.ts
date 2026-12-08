@@ -272,10 +272,17 @@ export async function runLoggedProcess({
     let spawnCommand = command;
     try {
       const windows = process.platform === 'win32';
-      // Worker threads cannot change cwd for cross-spawn's command lookup.
-      // An explicit relative path is still relative to the child's cwd.
-      if (windows && /[\\/]/.test(command) && !isAbsolute(command)) {
-        spawnCommand = resolve(cwd, command);
+      if (windows && !isAbsolute(command)) {
+        // cross-spawn cannot switch cwd when it looks up a command in a worker.
+        // Check the child's cwd explicitly before falling back to the usual lookup.
+        const fromChildCwd = resolve(cwd, command);
+        if (
+          /[\\/]/.test(command) ||
+          windowsCommandLookup._parse(fromChildCwd, args, { cwd, env }).file !=
+            null
+        ) {
+          spawnCommand = fromChildCwd;
+        }
       }
       if (
         windows &&
