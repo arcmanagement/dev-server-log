@@ -181,6 +181,13 @@ export async function runLoggedProcess({
     }
   };
 
+  const spawnChild = (spawnCommand: string) =>
+    spawn(spawnCommand, args, {
+      cwd,
+      env,
+      stdio: ['inherit', 'pipe', 'pipe'],
+    });
+
   return await new Promise<RunLoggedProcessResult>((done, reject) => {
     let child: ReturnType<typeof spawn>;
     let didFinish = false;
@@ -238,7 +245,13 @@ export async function runLoggedProcess({
 
     const failToStart = (error: unknown) => {
       pendingJsonl = undefined;
-      reportError(error);
+      try {
+        reportError(error);
+      } catch (logError) {
+        cleanup();
+        reject(logError);
+        return;
+      }
       finish(null, null, 1);
     };
 
@@ -272,11 +285,7 @@ export async function runLoggedProcess({
         // A shell starting is not proof that the requested command started.
         awaitingWindowsLookup = true;
       }
-      child = spawn(spawnCommand, args, {
-        cwd,
-        env,
-        stdio: ['inherit', 'pipe', 'pipe'],
-      });
+      child = spawnChild(spawnCommand);
     } catch (error) {
       if (error instanceof TypeError || error instanceof RangeError) {
         cleanup();
