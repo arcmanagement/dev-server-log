@@ -46,6 +46,23 @@ describe('createChildEnv', () => {
     expect(createChildEnv({ NO_COLOR: '' }, tty).FORCE_COLOR).toBe('3');
   });
 
+  it('respects lowercase color variables on Windows', () => {
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+    if (platform == null) throw new Error('Missing process.platform');
+
+    Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+    try {
+      const tty = terminal({ isTTY: true, colorDepth: 24 });
+      const forced = { force_color: '0' };
+      const disabled = { no_color: '1' };
+      expect(createChildEnv(forced, tty)).toBe(forced);
+      expect(createChildEnv(disabled, tty)).toBe(disabled);
+      expect(createChildEnv({ no_color: '' }, tty).FORCE_COLOR).toBe('3');
+    } finally {
+      Object.defineProperty(process, 'platform', platform);
+    }
+  });
+
   it('can be disabled or forced explicitly', () => {
     expect(
       createChildEnv({}, terminal({ isTTY: true, colorDepth: 24 }), false)
@@ -73,12 +90,18 @@ describe('runLoggedProcess colors', () => {
       }),
       { getColorDepth: () => 8, isTTY: true },
     );
-    const env = { ...process.env };
+    const env = Object.assign(
+      Object.create({ DEVLOG_INHERITED_TEST: 'kept' }),
+      process.env,
+    ) as NodeJS.ProcessEnv;
     delete env.FORCE_COLOR;
     delete env.NO_COLOR;
 
     await runLoggedProcess({
-      args: ['-e', 'console.log("FORCE_COLOR=" + process.env.FORCE_COLOR)'],
+      args: [
+        '-e',
+        'console.log("FORCE_COLOR=" + process.env.FORCE_COLOR); console.log(process.env.DEVLOG_INHERITED_TEST);',
+      ],
       command: process.execPath,
       cwd: mkdtempSync(join(tmpdir(), 'dev-server-log-color-')),
       env,
@@ -89,5 +112,6 @@ describe('runLoggedProcess colors', () => {
     });
 
     expect(output).toContain('FORCE_COLOR=2');
+    expect(output).toContain('kept');
   });
 });
