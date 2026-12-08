@@ -205,12 +205,14 @@ export async function runLoggedProcess({
     };
 
     child.stdout?.on('data', (data: Buffer) => {
+      if (didFinish) return;
       terminalStdout.write(data);
       writePlainLog(data);
       writeOutputJsonl('stdout', data);
     });
 
     child.stderr?.on('data', (data: Buffer) => {
+      if (didFinish) return;
       terminalStderr.write(data);
       writePlainLog(data);
       writeOutputJsonl('stderr', data);
@@ -223,9 +225,16 @@ export async function runLoggedProcess({
         errorName: error.name,
         errorMessage: error.message,
       });
-      // Without a pid the child never started, so 'close' may still fire
-      // but no output will follow. Otherwise wait for 'close' to finish.
-      if (child.pid == null) finish(null, null, 1);
+      // cross-spawn can report a missing Windows command after starting cmd.exe.
+      // A signal or IPC error on a running child must still wait for 'close'.
+      const spawnError = error as NodeJS.ErrnoException;
+      if (
+        child.pid == null ||
+        (spawnError.code === 'ENOENT' &&
+          spawnError.syscall === `spawn ${command}`)
+      ) {
+        finish(null, null, 1);
+      }
     });
 
     child.on('close', (code, signal) => {
