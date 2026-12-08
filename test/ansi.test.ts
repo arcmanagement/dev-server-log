@@ -26,4 +26,17 @@ describe('stripAnsi', () => {
   it('keeps plain text unchanged', () => {
     expect(stripAnsi('GET /api [200] 12ms')).toBe('GET /api [200] 12ms');
   });
+
+  it.each([
+    'P',
+    'X',
+    '^',
+    '_',
+  ])('keeps BEL inside the %s control string until ST', (family) => {
+    const esc = String.fromCharCode(27);
+    const bell = String.fromCharCode(7);
+    const st = esc + String.fromCharCode(92);
+    const control = `${esc + family}sample${bell}text${st}`;
+    expect(stripAnsi(`前${control}${control}後`)).toBe('前後');
+  });
 });

@@ -86,6 +86,40 @@ describe('runLoggedProcess', () => {
     );
   });
 
+  it('keeps raw output and removes controls from completed and final JSONL records', async () => {
+    const cwd = tempDir();
+    const esc = String.fromCharCode(27);
+    const st = esc + String.fromCharCode(92);
+    const first = `${esc}[32m前${esc}[0m`;
+    const tail = `末尾${esc}_sample${st}完了`;
+    const chunks = [first.slice(0, 3), `${first.slice(3)}\n${tail}`];
+    const bytes = chunks.map((chunk) => Array.from(Buffer.from(chunk)));
+    const terminalStdout = new MemoryWritable();
+
+    const result = await runLoggedProcess({
+      args: [
+        '-e',
+        'const chunks = JSON.parse(process.argv[1]); process.stdout.write(Buffer.from(chunks[0]), () => setTimeout(() => process.stdout.write(Buffer.from(chunks[1])), 10));',
+        JSON.stringify(bytes),
+      ],
+      command: process.execPath,
+      cwd,
+      label: 'captured',
+      logPath: 'captured.log',
+      terminalStdout,
+      terminalStderr: new MemoryWritable(),
+    });
+
+    expect(result.exitCode).toBe(0);
+    expect(terminalStdout.text()).toBe(`${first}\n${tail}`);
+    expect(readFileSync(result.logPath, 'utf8')).toContain(`${first}\n${tail}`);
+    const entries = readJsonl(result.jsonlPath);
+    expect(entries.filter((entry) => entry.event === 'output')).toMatchObject([
+      { stream: 'stdout', message: first, messagePlain: '前' },
+      { stream: 'stdout', message: tail, messagePlain: '末尾完了' },
+    ]);
+  });
+
   it('returns the child exit code', async () => {
     const cwd = tempDir();
 

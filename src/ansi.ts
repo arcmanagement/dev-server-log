@@ -3,9 +3,9 @@ const BEL = String.fromCharCode(7);
 
 const ANSI_ESCAPE_PATTERN = new RegExp(
   [
-    // OSC (ESC ]) and DCS/SOS/PM/APC (ESC P, X, ^, _) strings, terminated by
-    // BEL or ST (ESC \), e.g. OSC 8 hyperlinks and window titles.
-    `${ESC}[\\]PX^_][^${BEL}${ESC}]*(?:${BEL}|${ESC}\\\\)`,
+    // OSC ends with BEL or ST. DCS, SOS, PM and APC end only with ST.
+    `${ESC}\\][^${BEL}${ESC}]*(?:${BEL}|${ESC}\\\\)`,
+    `${ESC}[PX^_][^${ESC}]*${ESC}\\\\`,
     // CSI sequences such as colors and cursor movement.
     `${ESC}\\[[0-?]*[ -/]*[@-~]`,
     // Other two-character escapes.
