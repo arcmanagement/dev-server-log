@@ -1,9 +1,7 @@
-import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Writable } from 'node:stream';
-import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
 import { runLoggedProcess } from '../src/process.js';
@@ -127,33 +125,6 @@ describe('runLoggedProcess', () => {
     expect(entries.map((entry) => entry.event)).toEqual(['error']);
     expect(readFileSync(join(cwd, '.log/missing.log'), 'utf8')).toContain(
       'missing failed: spawn dev-server-log-command-that-does-not-exist ENOENT',
-    );
-  });
-
-  it('exits the CLI with one error record when the command cannot start', () => {
-    const cwd = tempDir();
-    const cli = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
-    const result = spawnSync(
-      process.execPath,
-      [
-        cli,
-        '--name',
-        'missing',
-        '--log',
-        'cli.log',
-        '--',
-        'devlog-no-such-command-fixture',
-      ],
-      { cwd, encoding: 'utf8', timeout: 10_000 },
-    );
-
-    expect(result.error).toBeUndefined();
-    expect(result.status).toBe(1);
-    expect(result.signal).toBeNull();
-    expect(result.stderr).toContain('ENOENT');
-    expect(result.stderr).not.toMatch(/\n\s+at |\bUnhandled\b/);
-    expect(readJsonl(join(cwd, 'cli.jsonl')).map(({ event }) => event)).toEqual(
-      ['error'],
     );
   });
 

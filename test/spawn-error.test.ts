@@ -1,8 +1,10 @@
+import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough, Writable } from 'node:stream';
+import { fileURLToPath } from 'node:url';
 import spawn from 'cross-spawn';
 import { afterEach, expect, it, vi } from 'vitest';
 
@@ -59,6 +61,31 @@ const readEntries = (cwd: string): JsonlLogEntry[] =>
     .split('\n')
     .filter(Boolean)
     .map((line) => JSON.parse(line) as JsonlLogEntry);
+
+it('exits the CLI with one error record when the command cannot start', () => {
+  const cwd = tempDirectory();
+  const cli = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
+  const result = spawnSync(
+    process.execPath,
+    [
+      cli,
+      '--name',
+      'missing',
+      '--log',
+      'test.log',
+      '--',
+      'devlog-no-such-command-fixture',
+    ],
+    { cwd, encoding: 'utf8', timeout: 10_000 },
+  );
+
+  expect(result.error).toBeUndefined();
+  expect(result.status).toBe(1);
+  expect(result.signal).toBeNull();
+  expect(result.stderr).toContain('ENOENT');
+  expect(result.stderr).not.toMatch(/\n\s+at |\bUnhandled\b/);
+  expect(readEntries(cwd).map(({ event }) => event)).toEqual(['error']);
+});
 
 it('handles a synchronous startup error and finalizes each sink once', async () => {
   const cwd = tempDirectory();
