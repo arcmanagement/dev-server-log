@@ -34,17 +34,25 @@ devlog --name storybook --log .log/storybook.log -- storybook dev --port 6006 --
 
 ## Colors and TTY
 
-The command's stdout and stderr are pipes, not a TTY, so many tools would
-turn their colors off. When `devlog` itself runs in a color-capable terminal,
-it sets `FORCE_COLOR` for the command (1, 2 or 3 depending on the terminal's
-color depth) so colors are kept in the terminal and in the `message` field.
+The command receives pipes for stdout and stderr. When the wrapper's stdout
+is a color-capable TTY, `devlog` sets `FORCE_COLOR` for the command based on
+the terminal's color depth (4 → 1, 8 → 2, 24 → 3). A TTY without depth
+information defaults to level 1. JSONL keeps colors in `message` and
+provides a color-free `messagePlain`.
 
-- An existing `FORCE_COLOR` or `NO_COLOR` in the environment is respected.
-- Pass `--no-force-color` (or `forceColor: false` in the library API) to
-  disable it.
+- Detection uses the wrapper's stdout (`terminalStdout` in the library API)
+  for both child streams. Redirecting only stderr keeps detection active.
+  Redirecting stdout disables it even when stderr is a terminal.
+- Any existing `FORCE_COLOR` value, including `0`, is passed through. A
+  non-empty `NO_COLOR` also prevents automatic injection. Both variables
+  are preserved when supplied together. An empty `NO_COLOR` allows detection.
+- `--no-force-color` and the library's `forceColor: false` disable automatic
+  injection and preserve existing environment settings. In the library,
+  `forceColor: true` uses the same detection as omitting the option. Set
+  `FORCE_COLOR` explicitly to force color when stdout is redirected.
 
-Features that need a real TTY on stdout, such as Vite's `press h + enter`
-keyboard shortcuts, are not available while the command is wrapped.
+The wrapper does not give the command a PTY. Keyboard shortcuts that depend
+on one, such as Vite's `press h + enter`, are unavailable.
 
 ## package.json examples
 

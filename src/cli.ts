@@ -58,7 +58,7 @@ program
   )
   .option(
     '--no-force-color',
-    'do not set FORCE_COLOR for the command when the terminal supports colors',
+    'disable automatic FORCE_COLOR injection for the command',
   )
   .argument(
     '<command...>',

@@ -67,9 +67,9 @@ export type RunLoggedProcessOptions = {
   maxBytes?: number;
   maxRotatedFiles?: number;
   /**
-   * Set FORCE_COLOR for the command. Defaults to setting it when
-   * terminalStdout is a color-capable TTY and neither FORCE_COLOR nor
-   * NO_COLOR is set in env.
+   * Use terminalStdout to detect color support when true or omitted.
+   * False disables automatic FORCE_COLOR injection. Existing FORCE_COLOR
+   * and non-empty NO_COLOR values are preserved.
    */
   forceColor?: boolean;
   terminalStdout?: Writable;

@@ -44,7 +44,7 @@ export function createChildEnv(
 
   const { getColorDepth, isTTY } = terminal as TerminalWritable;
   const depth = isTTY === true ? (getColorDepth?.call(terminal, env) ?? 4) : 1;
-  if (forceColor !== true && depth < 4) return env;
+  if (depth < 4) return env;
 
   // Match spawn's enumeration, including inherited enumerable variables.
   const childEnv = Object.create(null) as NodeJS.ProcessEnv;
