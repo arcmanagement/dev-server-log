@@ -24,6 +24,16 @@ const signalExitCodes: Partial<Record<NodeJS.Signals, number>> = {
   SIGTERM: 143,
 };
 
+// cross-spawn 7 only turns a Windows shell's exit into ENOENT when its
+// command lookup found no file. Use the same lookup to identify that case.
+const windowsCommandLookup = spawn as typeof spawn & {
+  _parse(
+    command: string,
+    args: readonly string[],
+    options: { cwd: string; env: NodeJS.ProcessEnv },
+  ): { file?: string };
+};
+
 export async function runLoggedProcess({
   label,
   command,
@@ -54,6 +64,7 @@ export async function runLoggedProcess({
     stderr: new StringDecoder('utf8'),
     stdout: new StringDecoder('utf8'),
   };
+  let pendingJsonl: Record<string, unknown>[] | undefined;
 
   const writePlainLog = (data: Buffer | string) => {
     for (const rotatedPath of writeToLogSink(
@@ -66,13 +77,11 @@ export async function runLoggedProcess({
     }
   };
 
-  const writeJsonl = (entry: Record<string, unknown>) => {
+  const appendJsonl = (entry: Record<string, unknown>) => {
     const beforePath = jsonlSink.path;
     const beforeBytes = jsonlSink.bytesWritten;
     if (beforeBytes > 0) {
-      const estimated = Buffer.byteLength(
-        `${JSON.stringify({ timestamp: new Date().toISOString(), label, ...entry })}\n`,
-      );
+      const estimated = Buffer.byteLength(`${JSON.stringify(entry)}\n`);
       if (beforeBytes + estimated > logMaxBytes) {
         const rotatedPath = rotateLogSink(jsonlSink, logMaxRotatedFiles);
         if (rotatedPath != null) {
@@ -83,19 +92,24 @@ export async function runLoggedProcess({
       }
     }
 
-    writeJsonlEntry(
-      jsonlSink,
-      {
-        timestamp: new Date().toISOString(),
-        label,
-        ...entry,
-      },
-      logMaxBytes,
-      logMaxRotatedFiles,
-    );
+    writeJsonlEntry(jsonlSink, entry, logMaxBytes, logMaxRotatedFiles);
 
     if (beforePath !== jsonlSink.path) {
       terminalStderr.write(`[${label}] rotated jsonl log from ${beforePath}\n`);
+    }
+  };
+
+  const writeJsonl = (entry: Record<string, unknown>) => {
+    const record = { timestamp: new Date().toISOString(), label, ...entry };
+    if (pendingJsonl == null) appendJsonl(record);
+    else pendingJsonl.push(record);
+  };
+
+  const flushPendingJsonl = (includeOutput: boolean) => {
+    const records = pendingJsonl;
+    pendingJsonl = undefined;
+    for (const record of records ?? []) {
+      if (includeOutput || record.event !== 'output') appendJsonl(record);
     }
   };
 
@@ -164,6 +178,13 @@ export async function runLoggedProcess({
   );
 
   return await new Promise<RunLoggedProcessResult>((resolveResult) => {
+    if (
+      process.platform === 'win32' &&
+      windowsCommandLookup._parse(command, args, { cwd, env }).file == null
+    ) {
+      // cmd.exe can emit a lookup diagnostic before cross-spawn reports ENOENT.
+      pendingJsonl = [];
+    }
     const child = spawn(command, args, {
       cwd,
       env,
@@ -206,6 +227,7 @@ export async function runLoggedProcess({
 
     child.stdout?.on('data', (data: Buffer) => {
       if (didFinish) return;
+      flushPendingJsonl(true);
       terminalStdout.write(data);
       writePlainLog(data);
       writeOutputJsonl('stdout', data);
@@ -220,6 +242,12 @@ export async function runLoggedProcess({
 
     child.on('error', (error) => {
       if (didFinish) return;
+      const spawnError = error as NodeJS.ErrnoException;
+      const failedToStart =
+        child.pid == null ||
+        (spawnError.code === 'ENOENT' &&
+          spawnError.syscall === `spawn ${command}`);
+      if (failedToStart) flushPendingJsonl(false);
       terminalStderr.write(`${error.message}\n`);
       writeLifecycleLog('error', `failed: ${error.message}`, {
         errorName: error.name,
@@ -227,18 +255,13 @@ export async function runLoggedProcess({
       });
       // cross-spawn can report a missing Windows command after starting cmd.exe.
       // A signal or IPC error on a running child must still wait for 'close'.
-      const spawnError = error as NodeJS.ErrnoException;
-      if (
-        child.pid == null ||
-        (spawnError.code === 'ENOENT' &&
-          spawnError.syscall === `spawn ${command}`)
-      ) {
-        finish(null, null, 1);
-      }
+      if (failedToStart) finish(null, null, 1);
     });
 
+    child.once('exit', () => flushPendingJsonl(true));
     child.on('close', (code, signal) => {
       if (didFinish) return;
+      flushPendingJsonl(true);
       flushOutputJsonl();
       const exitDescription =
         signal == null ? `code ${code ?? 0}` : `signal ${signal}`;
