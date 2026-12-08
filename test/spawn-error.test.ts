@@ -18,6 +18,7 @@ it.each([
   ['spawn missing-command', null, 1, ['start', 'error']],
   ['kill', 7, 7, ['start', 'error', 'output', 'exit']],
 ] as const)('handles ENOENT from %s when the child has a pid', async (syscall, code, exitCode, events) => {
+  lookup.mockReturnValue(syscall === 'kill' ? { file: 'worker.cmd' } : {});
   const child = Object.assign(new EventEmitter(), {
     pid: 123,
     stdout: new PassThrough(),
@@ -33,27 +34,33 @@ it.each([
       callback();
     },
   });
-  const run = runLoggedProcess({
-    command: 'missing-command',
-    cwd,
-    label: 'spawn-error',
-    logPath: 'test.log',
-    terminalStderr: terminal,
-    terminalStdout: terminal,
-  });
-  child.emit(
-    'error',
-    Object.assign(new Error('ENOENT'), { code: 'ENOENT', syscall }),
-  );
-  child.stdout.write('trailing output\n');
-  child.emit('close', 7, null);
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+  Object.defineProperty(process, 'platform', { value: 'win32' });
+  try {
+    const run = runLoggedProcess({
+      command: 'missing-command',
+      cwd,
+      label: 'spawn-error',
+      logPath: 'test.log',
+      terminalStderr: terminal,
+      terminalStdout: terminal,
+    });
+    child.emit(
+      'error',
+      Object.assign(new Error('ENOENT'), { code: 'ENOENT', syscall }),
+    );
+    child.stdout.write('trailing output\n');
+    child.emit('close', 7, null);
 
-  expect(await run).toMatchObject({ code, exitCode, signal: null });
-  const entries = readFileSync(join(cwd, 'test.jsonl'), 'utf8')
-    .trim()
-    .split('\n')
-    .map((line) => JSON.parse(line) as JsonlLogEntry);
-  expect(entries.map((entry) => entry.event)).toEqual(events);
+    expect(await run).toMatchObject({ code, exitCode, signal: null });
+    const entries = readFileSync(join(cwd, 'test.jsonl'), 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as JsonlLogEntry);
+    expect(entries.map((entry) => entry.event)).toEqual(events);
+  } finally {
+    if (platform != null) Object.defineProperty(process, 'platform', platform);
+  }
 });
 
 it.each([

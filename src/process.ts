@@ -1,4 +1,4 @@
-import { resolve } from 'node:path';
+import { isAbsolute, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import spawn from 'cross-spawn';
 
@@ -178,14 +178,21 @@ export async function runLoggedProcess({
   );
 
   return await new Promise<RunLoggedProcessResult>((resolveResult) => {
+    const windows = process.platform === 'win32';
+    // Worker threads cannot change cwd for cross-spawn's command lookup.
+    // An explicit relative path is still relative to the child's cwd.
+    const spawnCommand =
+      windows && /[\\/]/.test(command) && !isAbsolute(command)
+        ? resolve(cwd, command)
+        : command;
     if (
-      process.platform === 'win32' &&
-      windowsCommandLookup._parse(command, args, { cwd, env }).file == null
+      windows &&
+      windowsCommandLookup._parse(spawnCommand, args, { cwd, env }).file == null
     ) {
       // cmd.exe can emit a lookup diagnostic before cross-spawn reports ENOENT.
       pendingJsonl = [];
     }
-    const child = spawn(command, args, {
+    const child = spawn(spawnCommand, args, {
       cwd,
       env,
       stdio: ['inherit', 'pipe', 'pipe'],
@@ -246,7 +253,7 @@ export async function runLoggedProcess({
       const failedToStart =
         child.pid == null ||
         (spawnError.code === 'ENOENT' &&
-          spawnError.syscall === `spawn ${command}`);
+          spawnError.syscall === `spawn ${spawnCommand}`);
       if (failedToStart) flushPendingJsonl(false);
       terminalStderr.write(`${error.message}\n`);
       writeLifecycleLog('error', `failed: ${error.message}`, {
