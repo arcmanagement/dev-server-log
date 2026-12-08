@@ -121,6 +121,14 @@ const result = await runLoggedProcess({
 process.exitCode = result.exitCode
 ```
 
+`createJsonlPath(logPath)` preserves relative and absolute paths, including
+drive-relative paths on Windows. Resolve its result against your chosen base
+directory if you need an absolute path. `runLoggedProcess` resolves its log
+paths against the supplied `cwd`.
+
+`normalizeForwardedArgs` is internal to the CLI. Pass the command arguments
+directly through the library's `args` option.
+
 ## Publishing
 
 Publishing is handled by GitHub Actions on `v*` tags.
