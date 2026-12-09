@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough, Writable } from 'node:stream';
@@ -56,12 +56,13 @@ const startFixture = (cwd: string) =>
     terminalStdout: terminal(),
   });
 
-const readEntries = (cwd: string): JsonlLogEntry[] =>
-  readFileSync(join(cwd, 'test.jsonl'), 'utf8')
+const readRecords = (path: string): JsonlLogEntry[] =>
+  readFileSync(path, 'utf8')
     .trim()
     .split('\n')
     .filter(Boolean)
     .map((line) => JSON.parse(line) as JsonlLogEntry);
+const readEntries = (cwd: string) => readRecords(join(cwd, 'test.jsonl'));
 
 it('exits the CLI with one error record when the command cannot start', () => {
   const cwd = tempDirectory();
@@ -86,6 +87,88 @@ it('exits the CLI with one error record when the command cannot start', () => {
   expect(result.stderr).toContain('ENOENT');
   expect(result.stderr).not.toMatch(/\n\s+at |\bUnhandled\b/);
   expect(readEntries(cwd).map(({ event }) => event)).toEqual(['error']);
+});
+
+it.each([
+  0, 8,
+])('rotates queued and final records with retention %i', async (limit) => {
+  const child = Object.assign(new EventEmitter(), {
+    pid: 123,
+    stdout: new PassThrough(),
+    stderr: new PassThrough(),
+  });
+  vi.mocked(spawn).mockReturnValue(
+    child as unknown as ReturnType<typeof spawn>,
+  );
+  const cwd = tempDirectory();
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+  if (platform == null) throw new Error('Missing process.platform');
+  let stderr = '';
+  const captureStderr = new Writable({
+    write(chunk, _encoding, done) {
+      stderr += chunk.toString();
+      done();
+    },
+  });
+  Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+  try {
+    const run = runLoggedProcess({
+      command: 'fixture-command',
+      cwd,
+      env: { Path: 'fixture-path' },
+      label: 'queue',
+      logPath: 'test.log',
+      maxBytes: 32,
+      maxRotatedFiles: limit,
+      terminalStderr: captureStderr,
+      terminalStdout: Object.assign(terminal(), {
+        isTTY: true,
+        getColorDepth: () => 8,
+      }),
+    });
+    const env = { Path: 'fixture-path', FORCE_COLOR: '2' };
+    expect(lookup).toHaveBeenLastCalledWith('fixture-command', [], {
+      cwd,
+      env,
+    });
+    expect(spawn).toHaveBeenCalledExactlyOnceWith('fixture-command', [], {
+      cwd,
+      env,
+      stdio: ['inherit', 'pipe', 'pipe'],
+    });
+
+    child.emit('spawn');
+    child.stdout.write('保留行\n末尾');
+    expect(readEntries(cwd)).toEqual([]);
+    expect(stderr).not.toContain('rotated jsonl log');
+    child.emit('exit', 7, null);
+    child.emit('close', 7, null);
+    expect(await run).toMatchObject({ code: 7, exitCode: 7, signal: null });
+
+    const prefix = '[queue] rotated jsonl log to ';
+    const notices = stderr
+      .split('\n')
+      .filter((line) => line.startsWith(prefix))
+      .map((line) => line.slice(prefix.length));
+    expect(notices).toHaveLength(3);
+    expect(new Set(notices).size).toBe(3);
+    const archives = readdirSync(cwd)
+      .filter((name) => name.endsWith('.jsonl') && name !== 'test.jsonl')
+      .map((name) => join(cwd, name));
+    expect(readEntries(cwd)).toMatchObject([{ event: 'exit', exitCode: 7 }]);
+    if (limit === 0) {
+      expect(archives).toEqual([]);
+    } else {
+      expect([...notices].sort()).toEqual(archives.sort());
+      expect(notices.flatMap(readRecords)).toMatchObject([
+        { event: 'start' },
+        { event: 'output', message: '保留行' },
+        { event: 'output', message: '末尾' },
+      ]);
+    }
+  } finally {
+    Object.defineProperty(process, 'platform', platform);
+  }
 });
 
 it('handles a synchronous startup error and finalizes each sink once', async () => {

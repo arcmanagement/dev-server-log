@@ -13,7 +13,6 @@ import { createJsonlPath } from './paths.js';
 import {
   closeLogSink,
   createLogSink,
-  rotateLogSink,
   writeJsonlEntry,
   writeToLogSink,
 } from './rotation.js';
@@ -144,6 +143,7 @@ export async function runLoggedProcess({
     stdout: new StringDecoder('utf8'),
   };
   let pendingJsonl: Record<string, unknown>[] | undefined = [];
+  let recordJsonl = true;
   let awaitingWindowsLookup = false;
   let didStart = false;
   const startedAt = new Date().toISOString();
@@ -160,25 +160,18 @@ export async function runLoggedProcess({
   };
 
   const appendJsonl = (entry: Record<string, unknown>) => {
-    const beforePath = jsonlSink.path;
-    const beforeBytes = jsonlSink.bytesWritten;
-    if (beforeBytes > 0) {
-      const estimated = Buffer.byteLength(`${JSON.stringify(entry)}\n`);
-      if (beforeBytes + estimated > logMaxBytes) {
-        const rotatedPath = rotateLogSink(jsonlSink, logMaxRotatedFiles);
-        if (rotatedPath != null) {
-          terminalStderr.write(
-            `[${label}] rotated jsonl log to ${rotatedPath}\n`,
-          );
-        }
-      }
-    }
-
-    writeJsonlEntry(jsonlSink, entry, logMaxBytes, logMaxRotatedFiles);
-
-    if (beforePath !== jsonlSink.path) {
-      terminalStderr.write(`[${label}] rotated jsonl log from ${beforePath}\n`);
-    }
+    if (!recordJsonl) return;
+    writeJsonlEntry(
+      jsonlSink,
+      entry,
+      logMaxBytes,
+      logMaxRotatedFiles,
+      (rotatedPath) => {
+        terminalStderr.write(
+          `[${label}] rotated jsonl log to ${rotatedPath}\n`,
+        );
+      },
+    );
   };
 
   const writeJsonl = (entry: Record<string, unknown>) => {
@@ -254,20 +247,20 @@ export async function runLoggedProcess({
     }
   };
 
-  const spawnChild = (spawnCommand: string) =>
-    spawn(spawnCommand, args, {
-      cwd,
-      env: createChildEnv(env, terminalStdout, forceColor),
-      stdio: ['inherit', 'pipe', 'pipe'],
-    });
-
   return await new Promise<RunLoggedProcessResult>((done, reject) => {
-    let child: ReturnType<typeof spawn>;
+    let child: ReturnType<typeof spawn> | undefined;
     let didFinish = false;
+
+    const reportWriteFailure = (error: unknown) => {
+      terminalStderr.write(
+        `${error instanceof Error ? error.message : String(error)}\n`,
+      );
+    };
 
     const cleanup = () => {
       if (didFinish) return;
       didFinish = true;
+      pendingJsonl = undefined;
       process.off('SIGINT', handleSigint);
       process.off('SIGTERM', handleSigterm);
       try {
@@ -283,7 +276,12 @@ export async function runLoggedProcess({
       exitCode: number,
     ) => {
       if (didFinish) return;
-      cleanup();
+      try {
+        cleanup();
+      } catch (error) {
+        reportWriteFailure(error);
+        exitCode = 1;
+      }
       done({
         code,
         exitCode,
@@ -293,10 +291,25 @@ export async function runLoggedProcess({
       });
     };
 
+    const guardWrite = (write: () => void) => {
+      if (didFinish) return false;
+      try {
+        write();
+        return true;
+      } catch (error) {
+        reportWriteFailure(error);
+        finish(null, null, 1);
+        child?.kill();
+        return false;
+      }
+    };
+
     const handleSignal = (signal: NodeJS.Signals) => {
       try {
         writeLifecycleLog('signal', `received ${signal}`, { signal });
       } catch (error) {
+        // Keep collecting plain output and the exit result if this sink was closed.
+        recordJsonl = jsonlSink.fileDescriptor != null;
         terminalStderr.write(
           `[${label}] could not record ${signal}: ${String(error)}\n`,
         );
@@ -304,7 +317,7 @@ export async function runLoggedProcess({
 
       // A controlling terminal can signal the foreground group even with piped stdin.
       if (signal === 'SIGINT' && isForegroundTerminalGroup()) return;
-      child.kill(signal);
+      child?.kill(signal);
     };
 
     const handleSigint = () => {
@@ -315,7 +328,7 @@ export async function runLoggedProcess({
       handleSignal('SIGTERM');
     };
 
-    const reportError = (error: unknown) => {
+    const reportChildError = (error: unknown) => {
       const { message, name } =
         error instanceof Error ? error : new Error(String(error));
       terminalStderr.write(`${message}\n`);
@@ -327,61 +340,64 @@ export async function runLoggedProcess({
 
     const failToStart = (error: unknown) => {
       pendingJsonl = undefined;
-      try {
-        reportError(error);
-      } catch (logError) {
-        cleanup();
-        reject(logError);
-        return;
-      }
-      finish(null, null, 1);
+      if (guardWrite(() => reportChildError(error))) finish(null, null, 1);
     };
 
-    try {
-      writePlainLog(`[${startedAt}] ${label} started\n`);
-      writePlainLog(`$ ${formatCommand(command, args)}\n`);
-      writePlainLog(`log max bytes: ${logMaxBytes}\n`);
-      writePlainLog(`log max rotated files: ${logMaxRotatedFiles}\n\n`);
-      terminalStderr.write(
-        `[${label}] writing logs to ${resolvedLogPath} and ${resolvedJsonlPath} (max ${logMaxBytes} bytes, ${logMaxRotatedFiles} rotated files)\n`,
-      );
-    } catch (error) {
-      cleanup();
-      reject(error);
+    if (
+      !guardWrite(() => {
+        writePlainLog(`[${startedAt}] ${label} started\n`);
+        writePlainLog(`$ ${formatCommand(command, args)}\n`);
+        writePlainLog(`log max bytes: ${logMaxBytes}\n`);
+        writePlainLog(`log max rotated files: ${logMaxRotatedFiles}\n\n`);
+        terminalStderr.write(
+          `[${label}] writing logs to ${resolvedLogPath} and ${resolvedJsonlPath} (max ${logMaxBytes} bytes, ${logMaxRotatedFiles} rotated files)\n`,
+        );
+      })
+    ) {
       return;
     }
 
     let spawnCommand = command;
     try {
+      const childOptions = {
+        cwd,
+        env: createChildEnv(env, terminalStdout, forceColor),
+      };
       const windows = process.platform === 'win32';
       if (windows && !isAbsolute(command)) {
-        // cross-spawn cannot switch cwd when it looks up a command in a worker.
-        // Check the child's cwd explicitly before falling back to the usual lookup.
+        // cross-spawn cannot switch cwd when looking up a command in a worker.
         const fromChildCwd = resolve(cwd, command);
         if (
           /[\\/]/.test(command) ||
-          windowsCommandLookup._parse(fromChildCwd, args, { cwd, env }).file !=
+          windowsCommandLookup._parse(fromChildCwd, args, childOptions).file !=
             null
         ) {
           spawnCommand = fromChildCwd;
         } else if (!isMainThread) {
           spawnCommand =
-            resolveWindowsPathCommand(command, args, cwd, env) ?? command;
+            resolveWindowsPathCommand(command, args, cwd, childOptions.env) ??
+            command;
         }
       }
       if (
         windows &&
-        windowsCommandLookup._parse(spawnCommand, args, { cwd, env }).file ==
+        windowsCommandLookup._parse(spawnCommand, args, childOptions).file ==
           null
       ) {
         // A shell starting is not proof that the requested command started.
         awaitingWindowsLookup = true;
       }
-      child = spawnChild(spawnCommand);
+      child = spawn(spawnCommand, args, {
+        ...childOptions,
+        stdio: ['inherit', 'pipe', 'pipe'],
+      });
     } catch (error) {
       if (error instanceof TypeError || error instanceof RangeError) {
-        cleanup();
-        reject(error);
+        try {
+          cleanup();
+        } finally {
+          reject(error);
+        }
       } else {
         failToStart(error);
       }
@@ -389,64 +405,63 @@ export async function runLoggedProcess({
     }
 
     const confirmUnambiguousStart = () => {
-      if (!didFinish && !awaitingWindowsLookup) confirmStart();
+      if (!awaitingWindowsLookup) confirmStart();
     };
-    child.once('spawn', confirmUnambiguousStart);
+    child.once('spawn', () => guardWrite(confirmUnambiguousStart));
 
-    child.stdout?.on('data', (data: Buffer) => {
-      if (didFinish) return;
-      confirmUnambiguousStart();
-      terminalStdout.write(data);
-      writePlainLog(data);
-      writeOutputJsonl('stdout', data);
-    });
+    const writeChunk = (stream: LogStream, data: Buffer) => {
+      guardWrite(() => {
+        confirmUnambiguousStart();
+        const terminal = stream === 'stdout' ? terminalStdout : terminalStderr;
+        terminal.write(data);
+        writePlainLog(data);
+        writeOutputJsonl(stream, data);
+      });
+    };
+    child.stdout?.on('data', (data: Buffer) => writeChunk('stdout', data));
+    child.stderr?.on('data', (data: Buffer) => writeChunk('stderr', data));
 
-    child.stderr?.on('data', (data: Buffer) => {
-      if (didFinish) return;
-      confirmUnambiguousStart();
-      terminalStderr.write(data);
-      writePlainLog(data);
-      writeOutputJsonl('stderr', data);
-    });
-
+    const startedChild = child;
     child.on('error', (error) => {
       if (didFinish) return;
       const spawnError = error as NodeJS.ErrnoException;
       const failedToStart =
-        child.pid == null ||
+        startedChild.pid == null ||
         (spawnError.code === 'ENOENT' &&
           spawnError.syscall === `spawn ${spawnCommand}`);
-      // A signal or IPC error on a running child must still wait for 'close'.
+      // A signal or IPC error on a running child must still wait for close.
       if (failedToStart) {
         failToStart(error);
       } else {
-        confirmStart();
-        reportError(error);
+        guardWrite(() => {
+          confirmStart();
+          reportChildError(error);
+        });
       }
     });
 
-    child.once('exit', () => {
-      if (!didFinish) confirmStart();
-    });
+    child.once('exit', () => guardWrite(confirmStart));
     child.on('close', (code, signal) => {
-      if (didFinish) return;
-      confirmStart();
-      flushOutputJsonl();
       const exitDescription =
         signal == null ? `code ${code ?? 0}` : `signal ${signal}`;
       const exitCode =
         signal == null ? (code ?? 0) : (signalExitCodes[signal] ?? 1);
 
-      writeLifecycleLog('exit', `exited with ${exitDescription}`, {
-        code,
-        signal,
-        exitCode,
-      });
-      finish(code, signal, exitCode);
+      if (
+        guardWrite(() => {
+          confirmStart();
+          flushOutputJsonl();
+          writeLifecycleLog('exit', `exited with ${exitDescription}`, {
+            code,
+            signal,
+            exitCode,
+          });
+        })
+      ) {
+        finish(code, signal, exitCode);
+      }
     });
 
-    // Keep handling signals until the command exits so that devlog is not
-    // killed by a repeated signal while the command is shutting down.
     process.on('SIGINT', handleSigint);
     process.on('SIGTERM', handleSigterm);
   });

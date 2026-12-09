@@ -1,6 +1,7 @@
 import {
   closeSync,
   existsSync,
+  ftruncateSync,
   mkdirSync,
   openSync,
   readdirSync,
@@ -13,7 +14,7 @@ import { dirname, parse, resolve } from 'node:path';
 
 export type LogSink = {
   path: string;
-  fileDescriptor: number;
+  fileDescriptor: number | undefined;
   bytesWritten: number;
 };
 
@@ -125,22 +126,32 @@ export function createLogSink(
 }
 
 export function closeLogSink(sink: LogSink): void {
-  closeSync(sink.fileDescriptor);
+  const descriptor = sink.fileDescriptor;
+  if (descriptor == null) return;
+  sink.fileDescriptor = undefined;
+  closeSync(descriptor);
+}
+
+function logDescriptor(sink: LogSink): number {
+  if (sink.fileDescriptor == null) throw new Error('Log sink is closed');
+  return sink.fileDescriptor;
 }
 
 export function rotateLogSink(
   sink: LogSink,
   maxRotatedFiles: number,
+  onRotate?: (path: string) => void,
 ): string | undefined {
   if (sink.bytesWritten === 0) return undefined;
 
-  closeSync(sink.fileDescriptor);
+  closeLogSink(sink);
   const rotatedPath = buildRotatedLogPath(sink.path);
   renameSync(sink.path, rotatedPath);
+  sink.bytesWritten = 0;
+  onRotate?.(rotatedPath);
   pruneRotatedLogs(sink.path, maxRotatedFiles, rotatedPath);
 
   sink.fileDescriptor = openSync(sink.path, 'w');
-  sink.bytesWritten = 0;
 
   return rotatedPath;
 }
@@ -166,7 +177,7 @@ export function writeToLogSink(
       buffer.length - offset,
     );
     const chunk = buffer.subarray(offset, offset + writableBytes);
-    writeSync(sink.fileDescriptor, chunk);
+    writeSync(logDescriptor(sink), chunk);
     sink.bytesWritten += chunk.length;
     offset += chunk.length;
   }
@@ -179,15 +190,55 @@ export function writeJsonlEntry(
   entry: Record<string, unknown>,
   maxBytes: number,
   maxRotatedFiles: number,
+  onRotate?: (path: string) => void,
 ): string | undefined {
   const buffer = Buffer.from(`${JSON.stringify(entry)}\n`);
+  let rotatedPath: string | undefined;
 
+  // Rotate only between entries so that JSON lines are never split.
   if (sink.bytesWritten > 0 && sink.bytesWritten + buffer.length > maxBytes) {
-    rotateLogSink(sink, maxRotatedFiles);
+    rotatedPath = rotateLogSink(sink, maxRotatedFiles, onRotate);
   }
 
-  writeSync(sink.fileDescriptor, buffer);
+  const descriptor = logDescriptor(sink);
+  const recordStart = sink.bytesWritten;
+  let offset = 0;
+  try {
+    while (offset < buffer.length) {
+      const written = writeSync(
+        descriptor,
+        buffer,
+        offset,
+        buffer.length - offset,
+        recordStart + offset,
+      );
+      if (written === 0) throw new Error('JSONL write made no progress');
+      offset += written;
+    }
+  } catch (error) {
+    if (offset > 0) {
+      // The signal path can recover and write later records to this same file.
+      try {
+        ftruncateSync(descriptor, recordStart);
+      } catch (truncateError) {
+        const errors = [error, truncateError];
+        try {
+          closeLogSink(sink);
+        } catch (closeError) {
+          errors.push(closeError);
+        }
+        throw new AggregateError(
+          errors,
+          'Could not restore JSONL record boundary',
+          {
+            cause: error,
+          },
+        );
+      }
+    }
+    throw error;
+  }
   sink.bytesWritten += buffer.length;
 
-  return sink.path;
+  return rotatedPath;
 }
