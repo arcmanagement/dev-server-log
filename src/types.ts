@@ -66,6 +66,12 @@ export type RunLoggedProcessOptions = {
   jsonlPath?: string;
   maxBytes?: number;
   maxRotatedFiles?: number;
+  /**
+   * Use terminalStdout to detect color support when true or omitted.
+   * False disables automatic FORCE_COLOR injection. Existing FORCE_COLOR
+   * and non-empty NO_COLOR values are preserved.
+   */
+  forceColor?: boolean;
   terminalStdout?: Writable;
   terminalStderr?: Writable;
 };

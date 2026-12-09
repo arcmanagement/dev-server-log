@@ -32,6 +32,28 @@ devlog --name storybook --log .log/storybook.log -- storybook dev --port 6006 --
 .log/storybook.log   -> .log/storybook.jsonl
 ```
 
+## Colors and TTY
+
+The command receives pipes for stdout and stderr. When the wrapper's stdout
+is a color-capable TTY, `devlog` sets `FORCE_COLOR` for the command based on
+the terminal's color depth (4 → 1, 8 → 2, 24 → 3). A TTY without depth
+information defaults to level 1. JSONL keeps colors in `message` and
+provides a color-free `messagePlain`.
+
+- Detection uses the wrapper's stdout (`terminalStdout` in the library API)
+  for both child streams. Redirecting only stderr keeps detection active.
+  Redirecting stdout disables it even when stderr is a terminal.
+- Any existing `FORCE_COLOR` value, including `0`, is passed through. A
+  non-empty `NO_COLOR` also prevents automatic injection. Both variables
+  are preserved when supplied together. An empty `NO_COLOR` allows detection.
+- `--no-force-color` and the library's `forceColor: false` disable automatic
+  injection and preserve existing environment settings. In the library,
+  `forceColor: true` uses the same detection as omitting the option. Set
+  `FORCE_COLOR` explicitly to force color when stdout is redirected.
+
+The wrapper does not give the command a PTY. Keyboard shortcuts that depend
+on one, such as Vite's `press h + enter`, are unavailable.
+
 ## package.json examples
 
 ```json
@@ -53,6 +75,18 @@ For a NestJS app:
 }
 ```
 
+## Stopping a command
+
+In a POSIX controlling terminal, Ctrl+C sends SIGINT directly to the foreground
+process group. devlog skips forwarding SIGINT in that group, including when
+stdin is redirected. Supervisors that signal only devlog should use SIGTERM
+in this mode. Without a controlling terminal, devlog forwards parent-only
+SIGINT and SIGTERM. If the terminal foreground group cannot be read and
+devlog cannot confirm the absence of a controlling terminal, it skips forwarding
+SIGINT. Windows keeps the existing signal forwarding behavior. devlog waits
+for the command's streams to close before
+finishing, even if it receives repeated signals.
+
 ## Reading logs
 
 Humans can follow the plain text log:
@@ -60,6 +94,10 @@ Humans can follow the plain text log:
 ```sh
 tail -F .log/start-dev.log
 ```
+
+The plain text log keeps the command's output as is, including ANSI color
+codes, so `tail -F` shows it in color. Use `less -R` to page through it, or
+search `messagePlain` in the JSONL log when you need text without colors.
 
 Agents and scripts can query JSONL:
 
@@ -116,6 +154,15 @@ const result = await runLoggedProcess({
 
 process.exitCode = result.exitCode
 ```
+
+`createJsonlPath(logPath)` preserves relative and absolute paths, including
+drive-relative paths on Windows. Resolve its result against your chosen base
+directory if you need an absolute path. `runLoggedProcess` resolves its log
+paths against the supplied `cwd`.
+
+The public `normalizeForwardedArgs` export was removed. Pass only the child
+command's arguments through the library's `args` option, leaving out the leading
+CLI separator `--`. `runLoggedProcess` passes those arguments to the child unchanged.
 
 ## Publishing
 
