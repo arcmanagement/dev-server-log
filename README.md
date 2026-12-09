@@ -100,6 +100,16 @@ Or environment variables:
 DEV_SERVER_LOG_MAX_BYTES=20MB DEV_SERVER_LOG_MAX_ROTATED_FILES=4 pnpm dev
 ```
 
+Plain logs keep each fitting line in one file. The terminal still receives
+output immediately. In the file, a partial line can wait for its newline, the
+rotation threshold, or process exit. stdout and stderr are framed separately
+and written as lines or oversized segments become ready. On close, pending
+stdout then stderr is written before the exit record.
+
+Set the byte limit to a positive safe integer. An oversized plain line splits
+at UTF-8 character boundaries. If one character is wider than the configured
+limit, that character may exceed the budget by up to three bytes.
+
 JSONL rotates only between entries, so JSON lines are not split.
 
 ## Library API

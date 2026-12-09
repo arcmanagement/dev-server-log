@@ -55,12 +55,13 @@ export async function runLoggedProcess({
     stdout: new StringDecoder('utf8'),
   };
 
-  const writePlainLog = (data: Buffer | string) => {
+  const writePlainLog = (data: Buffer | string | null, stream?: LogStream) => {
     for (const rotatedPath of writeToLogSink(
       logSink,
       data,
       logMaxBytes,
       logMaxRotatedFiles,
+      stream,
     )) {
       terminalStderr.write(`[${label}] rotated log to ${rotatedPath}\n`);
     }
@@ -180,8 +181,8 @@ export async function runLoggedProcess({
       didFinish = true;
       process.off('SIGINT', handleSigint);
       process.off('SIGTERM', handleSigterm);
-      closeLogSink(logSink);
-      closeLogSink(jsonlSink);
+      closeLogSink(logSink, logMaxBytes, logMaxRotatedFiles);
+      closeLogSink(jsonlSink, logMaxBytes, logMaxRotatedFiles);
       resolveResult({
         code,
         exitCode,
@@ -206,13 +207,13 @@ export async function runLoggedProcess({
 
     child.stdout?.on('data', (data: Buffer) => {
       terminalStdout.write(data);
-      writePlainLog(data);
+      writePlainLog(data, 'stdout');
       writeOutputJsonl('stdout', data);
     });
 
     child.stderr?.on('data', (data: Buffer) => {
       terminalStderr.write(data);
-      writePlainLog(data);
+      writePlainLog(data, 'stderr');
       writeOutputJsonl('stderr', data);
     });
 
@@ -226,6 +227,8 @@ export async function runLoggedProcess({
     });
 
     child.on('close', (code, signal) => {
+      writePlainLog(null, 'stdout');
+      writePlainLog(null, 'stderr');
       flushOutputJsonl();
       const exitDescription =
         signal == null ? `code ${code ?? 0}` : `signal ${signal}`;
