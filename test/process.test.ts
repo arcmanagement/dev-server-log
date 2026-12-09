@@ -1,4 +1,10 @@
-import { mkdtempSync, readdirSync, readFileSync } from 'node:fs';
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Writable } from 'node:stream';
@@ -163,5 +169,80 @@ describe('runLoggedProcess', () => {
         expect(() => JSON.parse(line)).not.toThrow();
       }
     }
+  });
+
+  it('prunes only its own rotated logs, not logs whose name shares the prefix', async () => {
+    const cwd = tempDir();
+    const logDir = join(cwd, '.log');
+    mkdirSync(logDir);
+    const siblingFiles = [
+      'app.api.log',
+      'app.api.2026-01-01T00-00-00-000Z.log',
+      'app.api.jsonl',
+      'app.old.log',
+    ];
+    for (const file of siblingFiles) {
+      writeFileSync(join(logDir, file), 'keep\n');
+    }
+
+    for (let run = 0; run < 3; run += 1) {
+      await runLoggedProcess({
+        args: ['-e', 'console.log("run")'],
+        command: process.execPath,
+        cwd,
+        label: 'app',
+        logPath: '.log/app.log',
+        maxRotatedFiles: 1,
+        terminalStderr: new MemoryWritable(),
+        terminalStdout: new MemoryWritable(),
+      });
+    }
+
+    const files = readdirSync(logDir);
+    for (const file of siblingFiles) {
+      expect(files).toContain(file);
+    }
+    expect(
+      files.filter((file) => /^app\.\d{4}-.+Z(?:-\d+)*\.log$/.test(file)),
+    ).toHaveLength(1);
+    expect(
+      files.filter((file) => /^app\.\d{4}-.+Z(?:-\d+)*\.jsonl$/.test(file)),
+    ).toHaveLength(1);
+  });
+
+  it('keeps extensionless logs with impossible rotation names', async () => {
+    const cwd = tempDir();
+    const unrelatedLogs = [
+      'app.2026-12-08T09-00-00-000Z-0',
+      'app.2026-12-08T09-00-00-000Z-01',
+      'app.2026-02-30T09-00-00-000Z',
+      'app.2026-12-08T24-00-00-000Z',
+    ];
+    for (const file of unrelatedLogs) {
+      writeFileSync(join(cwd, file), 'keep\n');
+    }
+
+    for (let run = 0; run < 3; run += 1) {
+      await runLoggedProcess({
+        args: ['-e', 'console.log("run")'],
+        command: process.execPath,
+        cwd,
+        label: 'app',
+        logPath: 'app',
+        maxRotatedFiles: 1,
+        terminalStderr: new MemoryWritable(),
+        terminalStdout: new MemoryWritable(),
+      });
+    }
+
+    for (const file of unrelatedLogs) {
+      expect(readFileSync(join(cwd, file), 'utf8')).toBe('keep\n');
+    }
+    const rotations = readdirSync(cwd).filter(
+      (file) =>
+        /^app\.\d{4}-.+Z(?:-[1-9]\d*){0,2}$/.test(file) &&
+        !unrelatedLogs.includes(file),
+    );
+    expect(rotations).toHaveLength(1);
   });
 });
