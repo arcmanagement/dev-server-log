@@ -34,6 +34,39 @@ const windowsCommandLookup = spawn as typeof spawn & {
   ): { file?: string };
 };
 
+function resolveWindowsPathCommand(
+  command: string,
+  args: readonly string[],
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+): string | undefined {
+  // Node passes the first matching Windows environment key in sorted order.
+  const pathKey = Object.keys(env)
+    .sort()
+    .find((key) => key.toUpperCase() === 'PATH');
+  const directories =
+    pathKey == null
+      ? undefined
+      : env[pathKey]
+          ?.split(';')
+          .filter(Boolean)
+          .map((entry) => entry.replace(/^"(.*)"$/, '$1'));
+  if (!directories?.some((directory) => !isAbsolute(directory)))
+    return undefined;
+
+  // Use absolute candidates so worker lookups use the child's cwd. Keep PATH
+  // order, including absolute entries, without changing the child's environment.
+  for (const directory of directories) {
+    const candidate = resolve(cwd, directory, command);
+    const file = windowsCommandLookup._parse(candidate, args, {
+      cwd,
+      env,
+    }).file;
+    if (file != null) return file;
+  }
+  return undefined;
+}
+
 export async function runLoggedProcess({
   label,
   command,
@@ -282,6 +315,9 @@ export async function runLoggedProcess({
             null
         ) {
           spawnCommand = fromChildCwd;
+        } else {
+          spawnCommand =
+            resolveWindowsPathCommand(command, args, cwd, env) ?? command;
         }
       }
       if (
