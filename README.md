@@ -83,6 +83,10 @@ Humans can follow the plain text log:
 tail -F .log/start-dev.log
 ```
 
+The plain text log keeps the command's output as is, including ANSI color
+codes, so `tail -F` shows it in color. Use `less -R` to page through it, or
+search `messagePlain` in the JSONL log when you need text without colors.
+
 Agents and scripts can query JSONL:
 
 ```sh
@@ -138,6 +142,15 @@ const result = await runLoggedProcess({
 
 process.exitCode = result.exitCode
 ```
+
+`createJsonlPath(logPath)` preserves relative and absolute paths, including
+drive-relative paths on Windows. Resolve its result against your chosen base
+directory if you need an absolute path. `runLoggedProcess` resolves its log
+paths against the supplied `cwd`.
+
+The public `normalizeForwardedArgs` export was removed. Pass only the child
+command's arguments through the library's `args` option, leaving out the leading
+CLI separator `--`. `runLoggedProcess` passes those arguments to the child unchanged.
 
 ## Publishing
 
