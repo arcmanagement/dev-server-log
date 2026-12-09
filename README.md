@@ -53,6 +53,15 @@ For a NestJS app:
 }
 ```
 
+## Stopping a command
+
+In a POSIX controlling terminal, Ctrl+C sends SIGINT directly to the foreground
+process group. devlog skips forwarding SIGINT in that group, including when
+stdin is redirected. Supervisors that signal only devlog should use SIGTERM
+in this mode. Without a controlling terminal, devlog forwards parent-only
+SIGINT and SIGTERM. It waits for the command's streams to close before
+finishing, even if it receives repeated signals.
+
 ## Reading logs
 
 Humans can follow the plain text log:

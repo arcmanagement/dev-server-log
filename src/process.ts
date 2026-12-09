@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import spawn from 'cross-spawn';
@@ -23,6 +24,24 @@ const signalExitCodes: Partial<Record<NodeJS.Signals, number>> = {
   SIGINT: 130,
   SIGTERM: 143,
 };
+
+function isForegroundTerminalGroup(): boolean {
+  if (process.platform === 'win32') return process.stdin.isTTY === true;
+
+  try {
+    const groups = execFileSync(
+      '/bin/ps',
+      ['-p', String(process.pid), '-o', 'pgid=', '-o', 'tpgid='],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 500 },
+    )
+      .trim()
+      .split(/\s+/);
+    const [processGroup = 0, terminalGroup = 0] = groups.map(Number);
+    return processGroup > 0 && processGroup === terminalGroup;
+  } catch {
+    return process.stdin.isTTY === true;
+  }
+}
 
 export async function runLoggedProcess({
   label,
@@ -192,10 +211,16 @@ export async function runLoggedProcess({
     };
 
     const handleSignal = (signal: NodeJS.Signals) => {
-      writeLifecycleLog('signal', `received ${signal}`, { signal });
-      // Ctrl+C in a terminal already sends SIGINT to the whole foreground
-      // process group, so forwarding it would deliver it to the command twice.
-      if (signal === 'SIGINT' && process.stdin.isTTY === true) return;
+      try {
+        writeLifecycleLog('signal', `received ${signal}`, { signal });
+      } catch (error) {
+        terminalStderr.write(
+          `[${label}] could not record ${signal}: ${String(error)}\n`,
+        );
+      }
+
+      // A controlling terminal can signal the foreground group even with piped stdin.
+      if (signal === 'SIGINT' && isForegroundTerminalGroup()) return;
       child.kill(signal);
     };
 
