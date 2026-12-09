@@ -43,6 +43,14 @@ type RunResult = {
   entries: JsonlLogEntry[];
 };
 
+function killFixtureGroup(pid: number): void {
+  try {
+    process.kill(-pid, 'SIGKILL');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+  }
+}
+
 async function runWithSignals(signals: NodeJS.Signals[]): Promise<RunResult> {
   const cwd = mkdtempSync(join(tmpdir(), 'dev-server-log-signal-'));
   const devlog = spawn(
@@ -58,33 +66,64 @@ async function runWithSignals(signals: NodeJS.Signals[]): Promise<RunResult> {
       '-e',
       gracefulChild,
     ],
-    { cwd, stdio: ['pipe', 'pipe', 'pipe'] },
+    { cwd, detached: true, stdio: ['ignore', 'pipe', 'pipe'] },
   );
 
-  await new Promise<void>((resolveReady) => {
-    devlog.stdout.on('data', (data: Buffer) => {
-      if (data.toString().includes('ready')) resolveReady();
+  let stdout = '';
+  let launchError: Error | undefined;
+  let result: Pick<RunResult, 'code' | 'signal'> | undefined;
+  devlog.stdout.setEncoding('utf8').on('data', (data: string) => {
+    stdout += data;
+  });
+  devlog.stderr.resume();
+  devlog.once('error', (error) => {
+    launchError = error;
+  });
+  const closed = new Promise<void>((resolveClose) => {
+    devlog.once('close', (code, signal) => {
+      result = { code, signal };
+      resolveClose();
     });
   });
 
-  const exited = new Promise<Pick<RunResult, 'code' | 'signal'>>(
-    (resolveExit) => {
-      devlog.on('exit', (code, signal) => resolveExit({ code, signal }));
-    },
-  );
+  try {
+    await vi.waitFor(
+      () => {
+        if (launchError != null) throw launchError;
+        expect(stdout).toContain('ready');
+      },
+      { timeout: 1500 },
+    );
 
-  for (const signal of signals) {
-    devlog.kill(signal);
-    await new Promise((resolveDelay) => setTimeout(resolveDelay, 50));
+    for (const signal of signals) {
+      expect(devlog.kill(signal)).toBe(true);
+      await new Promise((resolveDelay) => setTimeout(resolveDelay, 50));
+    }
+
+    const exit = await vi.waitFor(
+      () => {
+        if (result == null) throw new Error('devlog did not drain and exit');
+        return result;
+      },
+      { timeout: 2500 },
+    );
+    const entries = readFileSync(join(cwd, '.log/signal.jsonl'), 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as JsonlLogEntry);
+
+    return { ...exit, entries };
+  } finally {
+    try {
+      if (result == null && devlog.pid != null) {
+        // The detached CLI and its child belong to this fixture's process group.
+        killFixtureGroup(devlog.pid);
+      }
+      await closed;
+    } finally {
+      rmSync(cwd, { force: true, recursive: true });
+    }
   }
-
-  const { code, signal } = await exited;
-  const entries = readFileSync(join(cwd, '.log/signal.jsonl'), 'utf8')
-    .trim()
-    .split('\n')
-    .map((line) => JSON.parse(line) as JsonlLogEntry);
-
-  return { code, entries, signal };
 }
 
 describe.skipIf(process.platform === 'win32')('signal handling', () => {
@@ -103,7 +142,7 @@ describe.skipIf(process.platform === 'win32')('signal handling', () => {
     expect(entries.at(-1)).toMatchObject({ event: 'exit', exitCode: 0 });
   });
 
-  it('forwards SIGINT when stdin is not a terminal', async () => {
+  it('forwards SIGINT without a controlling terminal', async () => {
     const { code, entries } = await runWithSignals(['SIGINT']);
 
     expect(code).toBe(0);
