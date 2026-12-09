@@ -41,16 +41,17 @@ function resolveWindowsPathCommand(
   env: NodeJS.ProcessEnv,
 ): string | undefined {
   // Node passes the first matching Windows environment key in sorted order.
-  const pathKey = Object.keys(env)
-    .sort()
-    .find((key) => key.toUpperCase() === 'PATH');
-  const directories =
-    pathKey == null
-      ? undefined
-      : env[pathKey]
-          ?.split(';')
-          .filter(Boolean)
-          .map((entry) => entry.replace(/^"(.*)"$/, '$1'));
+  let pathKey: string | undefined;
+  for (const key in env) {
+    if (key.toUpperCase() === 'PATH' && (pathKey == null || key < pathKey)) {
+      pathKey = key;
+    }
+  }
+  if (pathKey == null) return undefined;
+  const directories = env[pathKey]
+    ?.split(';')
+    .map((entry) => entry.replace(/^"(.*)"$/, '$1'))
+    .filter(Boolean);
   if (!directories?.some((directory) => !isAbsolute(directory)))
     return undefined;
 

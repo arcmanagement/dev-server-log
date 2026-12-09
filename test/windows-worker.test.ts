@@ -46,7 +46,8 @@ it.each([
       import(workerData.moduleUrl).then(async ({ runLoggedProcess }) => {
         const run = runLoggedProcess({
           label: 'worker', command: workerData.command, cwd: workerData.cwd,
-          env: workerData.searchPath === undefined ? process.env : { Path: workerData.searchPath },
+          env: workerData.searchPath === undefined
+            ? process.env : Object.create({ Path: workerData.searchPath }),
           logPath: 'worker.log', terminalStderr: terminal, terminalStdout: terminal,
         });
         child.stderr.write('worker is running\r\n');
