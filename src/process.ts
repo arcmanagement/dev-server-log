@@ -148,12 +148,13 @@ export async function runLoggedProcess({
   let didStart = false;
   const startedAt = new Date().toISOString();
 
-  const writePlainLog = (data: Buffer | string) => {
+  const writePlainLog = (data: Buffer | string | null, stream?: LogStream) => {
     for (const rotatedPath of writeToLogSink(
       logSink,
       data,
       logMaxBytes,
       logMaxRotatedFiles,
+      stream,
     )) {
       terminalStderr.write(`[${label}] rotated log to ${rotatedPath}\n`);
     }
@@ -414,7 +415,7 @@ export async function runLoggedProcess({
         confirmUnambiguousStart();
         const terminal = stream === 'stdout' ? terminalStdout : terminalStderr;
         terminal.write(data);
-        writePlainLog(data);
+        writePlainLog(data, stream);
         writeOutputJsonl(stream, data);
       });
     };
@@ -450,6 +451,8 @@ export async function runLoggedProcess({
       if (
         guardWrite(() => {
           confirmStart();
+          writePlainLog(null, 'stdout');
+          writePlainLog(null, 'stderr');
           flushOutputJsonl();
           writeLifecycleLog('exit', `exited with ${exitDescription}`, {
             code,

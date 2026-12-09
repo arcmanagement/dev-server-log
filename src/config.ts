@@ -50,7 +50,14 @@ export function resolveLogMaxBytes(
   env: NodeJS.ProcessEnv,
   explicitMaxBytes?: number,
 ): number {
-  if (explicitMaxBytes != null) return explicitMaxBytes;
+  if (explicitMaxBytes != null) {
+    if (!Number.isSafeInteger(explicitMaxBytes) || explicitMaxBytes < 1) {
+      throw new Error(
+        'Invalid maxBytes: expected a positive safe integer byte size.',
+      );
+    }
+    return explicitMaxBytes;
+  }
 
   const raw = env.DEV_SERVER_LOG_MAX_BYTES;
   if (raw == null || raw.trim() === '') return DEFAULT_LOG_MAX_BYTES;
