@@ -143,6 +143,7 @@ it.runIf(process.platform === 'win32')(
   async () => {
     const cwd = mkdtempSync(join(tmpdir(), 'devlog-windows-relative-path-'));
     const command = 'relative-path-worker.cmd';
+    const searchPath = `bin;${join(process.env.SystemRoot ?? 'C:\\Windows', 'System32')}`;
     mkdirSync(join(cwd, 'bin'));
     writeFileSync(
       join(cwd, 'bin', command),
@@ -173,7 +174,7 @@ const timer = setInterval(() => {
         const { parentPort, workerData } = require('node:worker_threads');
         const terminal = new Writable({ write(_chunk, _encoding, done) { done(); } });
         const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toUpperCase() !== 'PATH'));
-        env.Path = 'bin';
+        env.Path = workerData.searchPath;
         env.DEVLOG_NODE = process.execPath;
         env.DEVLOG_FIXTURE = require('node:path').join(workerData.cwd, 'fixture.cjs');
         import(workerData.moduleUrl).then(async ({ runLoggedProcess }) => {
@@ -189,6 +190,7 @@ const timer = setInterval(() => {
         workerData: {
           command,
           cwd,
+          searchPath,
           moduleUrl: new URL('../dist/index.js', import.meta.url).href,
         },
       },
@@ -223,7 +225,7 @@ const timer = setInterval(() => {
                 expect.objectContaining({
                   event: 'output',
                   stream: 'stdout',
-                  message: 'PATH=bin',
+                  message: `PATH=${searchPath}`,
                 }),
               ]),
             );
@@ -231,9 +233,9 @@ const timer = setInterval(() => {
           },
           { timeout: 5000 },
         ),
-        result.then(() => {
+        result.then(([completed]) => {
           throw new Error(
-            'Worker finished before the live log could be checked',
+            `Worker finished before the live log could be checked: ${JSON.stringify(completed)}\n${readFileSync(join(cwd, 'native.log'), 'utf8')}`,
           );
         }),
       ]);
