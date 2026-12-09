@@ -1,14 +1,12 @@
-import { parse, resolve } from 'node:path';
+import { join, parse, sep } from 'node:path';
 
 export function createJsonlPath(logPath: string): string {
   const parsed = parse(logPath);
-  return resolve(parsed.dir, `${parsed.name}.jsonl`);
-}
+  const filename = `${parsed.name}.jsonl`;
 
-export function normalizeForwardedArgs(args: string[]): string[] {
-  const forwardedArgs = [...args];
-  if (forwardedArgs[0] === '--') {
-    forwardedArgs.shift();
+  // Joining a bare Windows drive with a filename makes it drive-absolute.
+  if (sep === '\\' && parsed.dir.length === 2 && parsed.dir.endsWith(':')) {
+    return parsed.dir + filename;
   }
-  return forwardedArgs;
+  return join(parsed.dir, filename);
 }
