@@ -115,8 +115,8 @@ async function runWithSignals(signals: NodeJS.Signals[]): Promise<RunResult> {
     return { ...exit, entries };
   } finally {
     try {
-      if (result == null && devlog.pid != null) {
-        // The detached CLI and its child belong to this fixture's process group.
+      if (devlog.pid != null) {
+        // The detached group's child can outlive a failed CLI process.
         killFixtureGroup(devlog.pid);
       }
       await closed;
