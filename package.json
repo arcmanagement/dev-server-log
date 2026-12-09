@@ -39,7 +39,7 @@
   ],
   "sideEffects": false,
   "engines": {
-    "node": ">=24"
+    "node": ">=22"
   },
   "packageManager": "pnpm@11.5.1",
   "publishConfig": {
@@ -64,7 +64,7 @@
     "@biomejs/biome": "^2.4.16",
     "@types/cross-spawn": "^6.0.6",
     "@types/node": "^25.9.1",
-    "commander": "^15.0.0",
+    "commander": "^14.0.3",
     "tsup": "^8.5.1",
     "tsx": "^4.22.4",
     "typescript": "6.0.3",
