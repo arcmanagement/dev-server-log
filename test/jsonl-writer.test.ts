@@ -23,6 +23,7 @@ const fs = vi.hoisted(() => ({
       ) => number
     >(),
   closeSync: vi.fn<(fd: number) => void>(),
+  ftruncateSync: vi.fn<(fd: number, length?: number) => void>(),
   openSync: vi.fn<(path: string, flags: string) => number>(),
 }));
 
@@ -36,6 +37,7 @@ beforeEach(async () => {
   vi.resetAllMocks();
   fs.writeSync.mockImplementation(actual.writeSync);
   fs.closeSync.mockImplementation(actual.closeSync);
+  fs.ftruncateSync.mockImplementation(actual.ftruncateSync);
   fs.openSync.mockImplementation(actual.openSync);
 });
 
@@ -170,79 +172,102 @@ it('reports a JSONL I/O failure and closes both sinks once', async () => {
   expect(new Set(fs.closeSync.mock.calls.flat()).size).toBe(2);
 });
 
-it.skipIf(process.platform === 'win32')(
-  'records the child exit after a partial signal record fails',
-  async () => {
-    const actual = await vi.importActual<typeof import('node:fs')>('node:fs');
-    const cwd = mkdtempSync(join(tmpdir(), 'devlog-signal-write-error-'));
-    const existing = process.listeners('SIGTERM');
-    let signalWrites = 0;
-    fs.writeSync.mockImplementation((fd, buffer, offset, length, position) => {
-      if (buffer.includes(Buffer.from('"event":"signal"'))) {
-        if (++signalWrites === 1)
-          return actual.writeSync(fd, buffer, offset, 10, position);
-        throw new Error('simulated ENOSPC during signal record');
-      }
-      return actual.writeSync(fd, buffer, offset, length, position);
+it.skipIf(process.platform === 'win32').each([
+  { case: 'discarding the partial record succeeds', rollbackFails: false },
+  { case: 'discarding the partial record fails', rollbackFails: true },
+])('preserves the child exit when $case', async ({ rollbackFails }) => {
+  const actual = await vi.importActual<typeof import('node:fs')>('node:fs');
+  const cwd = mkdtempSync(join(tmpdir(), 'devlog-signal-write-error-'));
+  const existing = process.listeners('SIGTERM');
+  if (rollbackFails) {
+    fs.ftruncateSync.mockImplementationOnce(() => {
+      throw new Error('simulated EIO during JSONL truncation');
     });
-    let stderr = '';
-    let onReady: () => void = () => {};
-    const ready = new Promise<void>((resolve) => {
-      onReady = resolve;
-    });
-    const child = runLoggedProcess({
-      label: 'test',
-      command: process.execPath,
-      args: [
-        '-e',
-        'const timer = setInterval(() => {}, 50); ' +
-          'process.once("SIGTERM", () => { clearInterval(timer); process.stdout.write("tail"); }); ' +
-          'process.stdout.write("ready\\n"); ' +
-          'setTimeout(() => process.exit(9), 3500).unref();',
-      ],
-      cwd,
-      logPath: 'test.log',
-      terminalStdout: new Writable({
-        write(_chunk, _encoding, done) {
-          onReady();
-          done();
-        },
-      }),
-      terminalStderr: new Writable({
-        write(chunk, _encoding, done) {
-          stderr += chunk.toString();
-          done();
-        },
-      }),
-    });
-    try {
-      await Promise.race([ready, child]);
-      const signal = process
-        .listeners('SIGTERM')
-        .find((listener) => !existing.includes(listener));
-      expect(signal).toBeDefined();
-      signal?.('SIGTERM');
-      expect(await child).toMatchObject({ code: 0, exitCode: 0, signal: null });
-      expect(signalWrites).toBe(2);
+  }
+  let signalWrites = 0;
+  fs.writeSync.mockImplementation((fd, buffer, offset, length, position) => {
+    if (buffer.includes(Buffer.from('"event":"signal"'))) {
+      if (++signalWrites === 1)
+        return actual.writeSync(fd, buffer, offset, 10, position);
+      throw new Error('simulated ENOSPC during signal record');
+    }
+    return actual.writeSync(fd, buffer, offset, length, position);
+  });
+  let stdout = '';
+  let stderr = '';
+  let onReady: () => void = () => {};
+  const ready = new Promise<void>((resolve) => {
+    onReady = resolve;
+  });
+  const child = runLoggedProcess({
+    label: 'test',
+    command: process.execPath,
+    args: [
+      '-e',
+      'const timer = setInterval(() => {}, 50); ' +
+        'process.once("SIGTERM", () => { clearInterval(timer); process.stdout.write("tail"); }); ' +
+        'process.stdout.write("ready\\n"); ' +
+        'setTimeout(() => process.exit(9), 3500).unref();',
+    ],
+    cwd,
+    logPath: 'test.log',
+    terminalStdout: new Writable({
+      write(chunk, _encoding, done) {
+        stdout += chunk.toString();
+        onReady();
+        done();
+      },
+    }),
+    terminalStderr: new Writable({
+      write(chunk, _encoding, done) {
+        stderr += chunk.toString();
+        done();
+      },
+    }),
+  });
+  try {
+    await Promise.race([ready, child]);
+    const signal = process
+      .listeners('SIGTERM')
+      .find((listener) => !existing.includes(listener));
+    expect(signal).toBeDefined();
+    signal?.('SIGTERM');
+    expect(await child).toMatchObject({ code: 0, exitCode: 0, signal: null });
+    expect(signalWrites).toBe(2);
+    expect(stdout).toBe('ready\ntail');
+    const plain = readFileSync(join(cwd, 'test.log'), 'utf8');
+    expect(plain).toContain('tail');
+    expect(plain).toContain('exited with code 0');
+    expect(fs.closeSync).toHaveBeenCalledTimes(2);
+    expect(new Set(fs.closeSync.mock.calls.flat()).size).toBe(2);
+    const jsonl = readFileSync(join(cwd, 'test.jsonl'), 'utf8');
+    if (rollbackFails) {
+      expect(stderr).toContain(
+        'could not record SIGTERM: AggregateError: Could not restore JSONL record boundary',
+      );
+      expect(jsonl).not.toContain('"message":"tail"');
+      expect(jsonl).not.toContain('"event":"exit"');
+    } else {
       expect(stderr).toContain(
         'could not record SIGTERM: Error: simulated ENOSPC',
       );
-      const records = readFileSync(join(cwd, 'test.jsonl'), 'utf8')
-        .trimEnd()
-        .split('\n')
-        .map((line) => JSON.parse(line));
-      expect(records).toMatchObject([
+      expect(
+        jsonl
+          .trimEnd()
+          .split('\n')
+          .map((line) => JSON.parse(line)),
+      ).toMatchObject([
         { event: 'start' },
         { event: 'output', message: 'ready' },
         { event: 'output', message: 'tail' },
         { event: 'exit', exitCode: 0 },
       ]);
-    } finally {
-      await child;
-      rmSync(cwd, { recursive: true, force: true });
     }
-  },
-);
+  } finally {
+    await child;
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
 
 it('notifies after rename and closes only live descriptors if reopening fails', async () => {
   const actual = await vi.importActual<typeof import('node:fs')>('node:fs');

@@ -143,6 +143,7 @@ export async function runLoggedProcess({
     stdout: new StringDecoder('utf8'),
   };
   let pendingJsonl: Record<string, unknown>[] | undefined = [];
+  let recordJsonl = true;
   let awaitingWindowsLookup = false;
   let didStart = false;
   const startedAt = new Date().toISOString();
@@ -159,6 +160,7 @@ export async function runLoggedProcess({
   };
 
   const appendJsonl = (entry: Record<string, unknown>) => {
+    if (!recordJsonl) return;
     writeJsonlEntry(
       jsonlSink,
       entry,
@@ -306,6 +308,8 @@ export async function runLoggedProcess({
       try {
         writeLifecycleLog('signal', `received ${signal}`, { signal });
       } catch (error) {
+        // Keep collecting plain output and the exit result if this sink was closed.
+        recordJsonl = jsonlSink.fileDescriptor != null;
         terminalStderr.write(
           `[${label}] could not record ${signal}: ${String(error)}\n`,
         );
