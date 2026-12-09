@@ -81,7 +81,10 @@ In a POSIX controlling terminal, Ctrl+C sends SIGINT directly to the foreground
 process group. devlog skips forwarding SIGINT in that group, including when
 stdin is redirected. Supervisors that signal only devlog should use SIGTERM
 in this mode. Without a controlling terminal, devlog forwards parent-only
-SIGINT and SIGTERM. It waits for the command's streams to close before
+SIGINT and SIGTERM. If the terminal foreground group cannot be read and
+devlog cannot confirm the absence of a controlling terminal, it skips forwarding
+SIGINT. Windows keeps the existing signal forwarding behavior. devlog waits
+for the command's streams to close before
 finishing, even if it receives repeated signals.
 
 ## Reading logs

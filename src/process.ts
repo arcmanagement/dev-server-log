@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { closeSync, openSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { isMainThread } from 'node:worker_threads';
@@ -28,7 +29,7 @@ const signalExitCodes: Partial<Record<NodeJS.Signals, number>> = {
 };
 
 function isForegroundTerminalGroup(): boolean {
-  if (process.platform === 'win32') return process.stdin.isTTY === true;
+  if (process.platform === 'win32') return false;
 
   try {
     const groups = execFileSync(
@@ -38,11 +39,27 @@ function isForegroundTerminalGroup(): boolean {
     )
       .trim()
       .split(/\s+/);
-    const [processGroup = 0, terminalGroup = 0] = groups.map(Number);
-    return processGroup > 0 && processGroup === terminalGroup;
+    const [processGroup, terminalGroup] = groups.map(Number);
+    if (
+      processGroup != null &&
+      Number.isInteger(processGroup) &&
+      processGroup > 0 &&
+      terminalGroup != null &&
+      Number.isInteger(terminalGroup)
+    ) {
+      return processGroup === terminalGroup;
+    }
   } catch {
-    return process.stdin.isTTY === true;
+    // The terminal device can still tell us whether forwarding is safe.
   }
+
+  try {
+    closeSync(openSync('/dev/tty', 'r'));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENXIO') return false;
+  }
+  // A terminal may already have sent SIGINT to the child.
+  return true;
 }
 
 // cross-spawn 7 only turns a Windows shell's exit into ENOENT when its
