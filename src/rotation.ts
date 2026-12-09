@@ -1,6 +1,7 @@
 import {
   closeSync,
   existsSync,
+  ftruncateSync,
   mkdirSync,
   openSync,
   readdirSync,
@@ -200,18 +201,44 @@ export function writeJsonlEntry(
   }
 
   const descriptor = logDescriptor(sink);
+  const recordStart = sink.bytesWritten;
   let offset = 0;
-  while (offset < buffer.length) {
-    const written = writeSync(
-      descriptor,
-      buffer,
-      offset,
-      buffer.length - offset,
-    );
-    if (written === 0) throw new Error('JSONL write made no progress');
-    offset += written;
-    sink.bytesWritten += written;
+  try {
+    while (offset < buffer.length) {
+      const written = writeSync(
+        descriptor,
+        buffer,
+        offset,
+        buffer.length - offset,
+        recordStart + offset,
+      );
+      if (written === 0) throw new Error('JSONL write made no progress');
+      offset += written;
+    }
+  } catch (error) {
+    if (offset > 0) {
+      // The signal path can recover and write later records to this same file.
+      try {
+        ftruncateSync(descriptor, recordStart);
+      } catch (truncateError) {
+        const errors = [error, truncateError];
+        try {
+          closeLogSink(sink);
+        } catch (closeError) {
+          errors.push(closeError);
+        }
+        throw new AggregateError(
+          errors,
+          'Could not restore JSONL record boundary',
+          {
+            cause: error,
+          },
+        );
+      }
+    }
+    throw error;
   }
+  sink.bytesWritten += buffer.length;
 
   return rotatedPath;
 }
