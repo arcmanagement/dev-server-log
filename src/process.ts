@@ -1,5 +1,6 @@
 import { isAbsolute, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
+import { isMainThread } from 'node:worker_threads';
 import spawn from 'cross-spawn';
 
 import { stripAnsi } from './ansi.js';
@@ -316,7 +317,7 @@ export async function runLoggedProcess({
             null
         ) {
           spawnCommand = fromChildCwd;
-        } else {
+        } else if (!isMainThread) {
           spawnCommand =
             resolveWindowsPathCommand(command, args, cwd, env) ?? command;
         }
